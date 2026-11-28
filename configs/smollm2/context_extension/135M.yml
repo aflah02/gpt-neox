@@ -1,7 +1,8 @@
 # Based on https://huggingface.co/HuggingFaceTB/SmolLM2-135M/blob/main/config.json
+# and https://github.com/huggingface/smollm/blob/main/text/pretraining/smollm2/config_smollm2_135M.yaml
 #
-# Same shape as SmolLM-135M; the released checkpoint has 8K context and RoPE base
-# 100,000.
+# Context-extension stage: continues from a pretraining checkpoint at 8K
+# context with RoPE base 100,000. Matches the released checkpoint.
 
 {
   "pipe_parallel_size": 1,
@@ -40,5 +41,5 @@
   "tokenizer_type": "HFTokenizer",
   # "vocab-file": "/path/to/SmolLM2-135M/tokenizer.json",
 
-  "init_method_std": 0.02
+  "init_method_std": 0.041666666666666664 # 1/sqrt(hidden_size), as in training
 }

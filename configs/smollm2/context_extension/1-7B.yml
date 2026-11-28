@@ -1,8 +1,9 @@
 # Based on https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B/blob/main/config.json
+# and https://github.com/huggingface/smollm/blob/main/text/pretraining/smollm2/config_smollm2_1B.yaml
 #
-# Same shape as SmolLM-1.7B. Pretrained at 2K context, then extended to 8K with
-# RoPE base 130,000 in a final stage (SmolLM2 paper, Section 4.6); this config
-# matches that stage and the released checkpoint.
+# Context-extension stage: continues from a pretraining checkpoint (before the
+# final 75B tokens) at 8K context with RoPE base 130,000 (SmolLM2 paper,
+# Section 4.6). Matches the released checkpoint.
 
 {
   "pipe_parallel_size": 1,
