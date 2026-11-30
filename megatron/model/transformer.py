@@ -435,6 +435,12 @@ def _get_attention_scaling(
     return norm_factor, coeff
 
 
+def _get_softmax_scale(norm_factor, coeff):
+    # Global attention scales Q·K^T by 1 / norm_factor, then the softmax
+    # multiplies by coeff. Flash Attention takes their product as softmax_scale.
+    return (1.0 if coeff is None else coeff) / norm_factor
+
+
 class ParallelSelfAttention(nn.Module):
     """Parallel self-attention layer abstract class.
 
@@ -588,6 +594,7 @@ class ParallelSelfAttention(nn.Module):
             mup=neox_args.parameterization != "sp",
             mup_attn_temp=neox_args.mup_attn_temp,
         )
+        self.softmax_scale = _get_softmax_scale(self.norm_factor, coeff)
 
         self.rpe = rpe
 
@@ -830,7 +837,7 @@ class ParallelSelfAttention(nn.Module):
             max_seqlen,
             max_seqlen,
             dropout_p=self.dropout_p if self.training else 0.0,
-            softmax_scale=None,
+            softmax_scale=self.softmax_scale,
             causal=True,
             **self._flash_attention_kwargs(query_layer.device),
         )
@@ -921,7 +928,7 @@ class ParallelSelfAttention(nn.Module):
                     cu_seqlens_k,
                     max_seqlen_q,
                     max_seqlen_k,
-                    softmax_scale=None,
+                    softmax_scale=self.softmax_scale,
                     causal=is_causal,
                     **extra_kwargs,
                 )
@@ -932,7 +939,7 @@ class ParallelSelfAttention(nn.Module):
                     key_layer,
                     value_layer,
                     self.dropout_p if self.training else 0.0,
-                    softmax_scale=None,
+                    softmax_scale=self.softmax_scale,
                     causal=True,
                     **extra_kwargs,
                 )
@@ -956,8 +963,10 @@ class ParallelSelfAttention(nn.Module):
             bias = self.alibi_embed.bias(sq, sk, query_layer.device, query_layer.dtype)
             bias = bias.unsqueeze(0).tile((b, 1, 1, 1))
 
+            # autograd.Function.apply takes positional arguments only:
+            # (q, k, v, bias, causal, softmax_scale).
             matmul_result = self.flash_triton_fn(
-                query_layer, key_layer, value_layer, bias=bias, causal=True
+                query_layer, key_layer, value_layer, bias, True, self.softmax_scale
             )
             matmul_result = matmul_result.transpose(1, 2)
 
