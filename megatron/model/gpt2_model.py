@@ -21,6 +21,7 @@ import math
 import torch
 import torch.nn as nn
 from collections import defaultdict
+from contextlib import contextmanager
 
 from functools import partial
 from megatron.model.utils import (
@@ -28,7 +29,9 @@ from megatron.model.utils import (
     SequentialWrapper,
     mark_weight_decay_group,
     recursive_setattr,
+    share_parameters,
 )
+from megatron.utils import get_unique_layer_index
 from megatron.model.norms import get_norm
 from megatron.model.parameterization import (
     get_init_methods_for_parameterization,
@@ -50,8 +53,58 @@ from megatron.model.mamba import ParallelMambaResidualLayerPipe
 from megatron.model.word_embeddings import EmbeddingPipe, SoftEmbedding
 
 # Pipeline parallelism
+from deepspeed import comm as dist
 from deepspeed.pipe import PipelineModule, LayerSpec, TiedLayerSpec
 from typing import Union, List
+
+
+class _SharedLayers:
+    """The first built layer of each unique layer, while a model is being built."""
+
+    def __init__(self):
+        self.owners = None
+
+    @contextmanager
+    def building(self):
+        self.owners = {}
+        try:
+            yield
+        finally:
+            self.owners = None
+
+
+class SharedLayerSpec(LayerSpec):
+    """LayerSpec for a transformer layer that shares its parameters with the other layers
+    mapped to the same unique layer (num_unique_layers). Inside `_SharedLayers.building()`,
+    the first layer built for a unique layer keeps its parameters and every later one is
+    given them, so a model never holds more than one extra copy of a layer's weights.
+    Each layer keeps its own layer number and KV cache."""
+
+    def __init__(self, shared_layers, unique_layer, typename, *args, **kwargs):
+        super().__init__(typename, *args, **kwargs)
+        self.shared_layers = shared_layers
+        self.unique_layer = unique_layer
+
+    def build(self, log=False):
+        module = super().build(log=log)
+        owners = self.shared_layers.owners
+        if owners is not None:
+            owner = owners.setdefault(self.unique_layer, module)
+            if owner is not module:
+                share_parameters(owner, module)
+        return module
+
+
+def _shared_layer_parameters(layer):
+    """The parameters a shared layer owns: T5 relative position biases are one module
+    used by every layer, so they are left out."""
+    rpe = {
+        id(p)
+        for m in layer.modules()
+        if isinstance(m, ParallelRelativePositionBias)
+        for p in m.parameters()
+    }
+    return [p for p in layer.parameters() if id(p) not in rpe]
 
 
 def gpt2_attention_mask_func(attention_scores, ltor_mask):
@@ -152,6 +205,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         )[0]
         self.__topology__ = topology
 
+        self._shared_layers = _SharedLayers()
         self.specs = []
         self.init_specs()  # initializes the layer specs (basically a fancy nn.Sequential)
 
@@ -210,6 +264,94 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 "RWKVResidualLayerPipe",
             ],
         )
+
+    def _transformer_layer_spec(self, typename, **kwargs):
+        """Spec for transformer layer kwargs["layer_number"], sharing its parameters with
+        the other layers of its unique layer when num_unique_layers is set."""
+        num_layers = self.neox_args.num_layers
+        num_unique_layers = self.neox_args.num_unique_layers
+        if num_unique_layers in (None, num_layers):
+            return LayerSpec(typename, **kwargs)
+        unique_layer = get_unique_layer_index(
+            kwargs["layer_number"],
+            num_layers,
+            num_unique_layers,
+            self.neox_args.param_sharing_style,
+        )
+        return SharedLayerSpec(self._shared_layers, unique_layer, typename, **kwargs)
+
+    def _build(self):
+        with self._shared_layers.building():
+            super()._build()
+
+    def _index_tied_modules(self):
+        tied_comms = super()._index_tied_modules()
+        self._shared_layer_comms = self._index_shared_layers()
+        return tied_comms
+
+    def _index_shared_layers(self):
+        """Process groups over the pipeline stages that hold copies of the same unique
+        layer, with the local copy's parameters. Like DeepSpeed's tied modules, the copies
+        are synced at start and after loading, and their gradients are summed every step."""
+        comms = []
+        if self._topo.get_dim("pipe") == 1:
+            return comms
+
+        stages = defaultdict(set)
+        local_layers = {}
+        for idx, spec in enumerate(self._layer_specs):
+            if isinstance(spec, SharedLayerSpec):
+                stages[spec.unique_layer].add(self.stage_owner(idx))
+                if self._local_start <= idx < self._local_stop:
+                    local_layers.setdefault(
+                        spec.unique_layer, self.forward_funcs[idx - self._local_start]
+                    )
+
+        # every rank creates the same groups in the same order
+        groups = {}
+        mp_size = self._grid.get_slice_parallel_world_size()
+        for unique_layer in sorted(stages):
+            layer_stages = tuple(sorted(stages[unique_layer]))
+            if len(layer_stages) == 1:
+                continue
+            for dp in range(self._grid.data_parallel_size):
+                for mp in range(mp_size):
+                    key = (layer_stages, dp, mp)
+                    if key not in groups:
+                        coords = {"data": dp, **({"model": mp} if mp_size > 1 else {})}
+                        ranks = [
+                            self._grid.stage_to_global(stage_id=s, **coords)
+                            for s in layer_stages
+                        ]
+                        groups[key] = (ranks, dist.new_group(ranks=ranks))
+                    ranks, group = groups[key]
+                    if self.global_rank not in ranks:
+                        continue
+                    params = _shared_layer_parameters(local_layers[unique_layer])
+                    comms.append((ranks, group, params))
+                    # count the copies once in the gradient norm
+                    if self.global_rank != min(ranks):
+                        for p in params:
+                            p.ds_pipe_replicated = True
+        return comms
+
+    def _synchronize_tied_weights(self):
+        super()._synchronize_tied_weights()
+        for ranks, group, params in self._shared_layer_comms:
+            for p in params:
+                dist.broadcast(p, src=min(ranks), group=group)
+
+    def get_tied_weights_and_groups(self):
+        return super().get_tied_weights_and_groups() + [
+            (p, group) for _, group, params in self._shared_layer_comms for p in params
+        ]
+
+    def allreduce_tied_weight_gradients(self):
+        super().allreduce_tied_weight_gradients()
+        for _, group, params in self._shared_layer_comms:
+            for p in params:
+                if p.grad is not None:
+                    dist.all_reduce(p.grad, group=group)
 
     def init_specs(self):
 
@@ -282,7 +424,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             ) = get_init_methods_for_parameterization(self.neox_args, layer_number=i)
             if layer_type in ["gmlp", "amlp"]:
                 self.specs.append(
-                    LayerSpec(
+                    self._transformer_layer_spec(
                         GMLPBlock,
                         init_method=hidden_init_method,
                         layer_number=i,
@@ -293,7 +435,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 )
             elif layer_type == "rwkv":
                 self.specs.append(
-                    LayerSpec(
+                    self._transformer_layer_spec(
                         RWKVResidualLayerPipe,
                         neox_args=self.neox_args,
                         layer_number=i,
@@ -301,7 +443,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 )
             elif layer_type in ["mamba"]:
                 self.specs.append(
-                    LayerSpec(
+                    self._transformer_layer_spec(
                         ParallelMambaResidualLayerPipe,
                         neox_args=self.neox_args,
                         init_method=hidden_init_method,
@@ -311,7 +453,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 )
             else:
                 self.specs.append(
-                    LayerSpec(
+                    self._transformer_layer_spec(
                         ParallelTransformerLayerPipe,
                         neox_args=self.neox_args,
                         attention_mask_func=gpt2_attention_mask_func,
@@ -417,25 +559,28 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         """
         layers = []
         tied_layers = defaultdict(list)
-        for n, spec in enumerate(self.specs):
-            if isinstance(spec, TiedLayerSpec):
-                if spec.key in tied_layers:
-                    # receiver
-                    layers.append(
-                        Lambda(lambda x: spec.forward_fn(tied_layers[spec.key][0], x))
-                    )
+        with self._shared_layers.building():
+            for n, spec in enumerate(self.specs):
+                if isinstance(spec, TiedLayerSpec):
+                    if spec.key in tied_layers:
+                        # receiver
+                        layers.append(
+                            Lambda(
+                                lambda x: spec.forward_fn(tied_layers[spec.key][0], x)
+                            )
+                        )
+                    else:
+                        # owner
+                        module = spec.build(log=False)
+                        layers.append(module)
+                        tied_layers[spec.key].append(module)
+                elif isinstance(spec, LayerSpec):
+                    layers.append(spec.build(log=False))
+                elif hasattr(spec, "__call__"):
+                    # check that it's a callable function
+                    layers.append(Lambda(spec))
                 else:
-                    # owner
-                    module = spec.build(log=False)
-                    layers.append(module)
-                    tied_layers[spec.key].append(module)
-            elif isinstance(spec, LayerSpec):
-                layers.append(spec.build(log=False))
-            elif hasattr(spec, "__call__"):
-                # check that it's a callable function
-                layers.append(Lambda(spec))
-            else:
-                raise ValueError(f"Layer number {n} ({spec}) Not recognized")
+                    raise ValueError(f"Layer number {n} ({spec}) Not recognized")
         model = SequentialWrapper(
             layers,
             self.activation_checkpoint_interval,

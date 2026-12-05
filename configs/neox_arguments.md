@@ -529,9 +529,10 @@ Model Arguments
 
     Default = None
 
-    Number of unique transformer layers. num-layers should be divisible by this value. Currently only has an effect when pipe_parallel_size=0.
+    Number of unique transformer layers. num-layers should be divisible by this value. Layers that map to the same unique layer
+    (see param_sharing_style) share all their parameters, so they must have the same attention type and be either all MoE or all dense layers.
 
-- **param_sharing_style**: str
+- **param_sharing_style**: typing.Literal['grouped', 'spaced']
 
     Default = grouped
 

@@ -37,7 +37,11 @@ from deepspeed.launcher.runner import DLTS_HOSTFILE
 from deepspeed.utils import logger as ds_logger
 from megatron.logging import Tee
 from megatron.tokenizer import build_tokenizer
-from megatron.utils import obtain_resource_pool, expand_attention_types
+from megatron.utils import (
+    obtain_resource_pool,
+    expand_attention_types,
+    get_unique_layer_index,
+)
 from .deepspeed_args import NeoXArgsDeepspeedConfig, NeoXArgsDeepspeedRunner
 from .neox_args import (
     NeoXArgsModel,
@@ -1536,6 +1540,30 @@ class NeoXArgs(*BASE_CLASSES):
                     defined_properties[item] = source_class.__name__
         return True
 
+    def _validate_shared_layers(self):
+        """Layers that share parameters must build the same modules."""
+        owners = {}
+        for layer_number in range(self.num_layers):
+            unique_layer = get_unique_layer_index(
+                layer_number,
+                self.num_layers,
+                self.num_unique_layers,
+                self.param_sharing_style,
+            )
+            kind = (
+                self.attention_config[layer_number],
+                self.moe_num_experts > 1
+                and layer_number % self.moe_expert_interval == 0,
+            )
+            owner, owner_kind = owners.setdefault(unique_layer, (layer_number, kind))
+            if kind != owner_kind:
+                raise ValueError(
+                    f"num_unique_layers={self.num_unique_layers} with "
+                    f"param_sharing_style={self.param_sharing_style} makes layers "
+                    f"{owner} and {layer_number} share parameters, but they differ "
+                    f"(attention type, MoE): {owner_kind} vs {kind}"
+                )
+
     def _validate_parameterization(self):
         name = self.parameterization
         if self.mup_base_hidden_size is None:
@@ -1729,8 +1757,12 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(error_message)
             return False
 
-        # Parameters sharing does not work with torch DDP.
+        # Layers that map to the same unique layer share all their parameters.
         if (self.num_unique_layers is not None) and (self.num_layers is not None):
+            if self.num_unique_layers < 1:
+                raise ValueError(
+                    f"num_unique_layers must be at least 1, got {self.num_unique_layers}"
+                )
             if not (self.num_unique_layers <= self.num_layers):
                 error_message = (
                     f"{FAIL}"
@@ -1750,6 +1782,8 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.error(error_message)
                 raise ValueError(error_message)
                 return False
+
+            self._validate_shared_layers()
 
         if self.fp16_lm_cross_entropy and self.precision != "fp16":
             error_message = (

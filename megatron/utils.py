@@ -354,6 +354,24 @@ def expand_attention_types(attention_config, num_layers):
     return newlist
 
 
+def get_unique_layer_index(
+    layer_number, num_layers, num_unique_layers, param_sharing_style
+):
+    """
+    Returns the index of the unique layer whose parameters layer `layer_number` uses.
+
+    With num_layers=4 and num_unique_layers=2, the "grouped" style maps the layers
+    to unique layers [0, 1, 0, 1] and the "spaced" style to [0, 0, 1, 1].
+    """
+    if num_unique_layers is None:
+        return layer_number
+    if param_sharing_style == "grouped":
+        return layer_number % num_unique_layers
+    if param_sharing_style == "spaced":
+        return layer_number // (num_layers // num_unique_layers)
+    raise ValueError(f"Unknown param_sharing_style: {param_sharing_style}")
+
+
 class OverflowMonitor:
 
     """

@@ -50,6 +50,35 @@ def get_param_shape(param):
     return getattr(param, "ds_shape", param.shape)
 
 
+def share_parameters(source: torch.nn.Module, target: torch.nn.Module):
+    """Make each parameter of `target` the parameter of `source` with the same name.
+
+    The two modules then train a single set of weights, while each keeps its own
+    attributes, buffers and state (such as its layer number and KV cache).
+    """
+    source_params = dict(source.named_parameters(remove_duplicate=False))
+    source_shapes = {n: get_param_shape(p) for n, p in source_params.items()}
+    target_shapes = {
+        n: get_param_shape(p)
+        for n, p in target.named_parameters(remove_duplicate=False)
+    }
+    if source_shapes != target_shapes:
+        mismatched = sorted(
+            n
+            for n in source_shapes.keys() | target_shapes.keys()
+            if source_shapes.get(n) != target_shapes.get(n)
+        )
+        raise ValueError(
+            f"Cannot share parameters between a {type(source).__name__} and a "
+            f"{type(target).__name__}: they differ in {mismatched}"
+        )
+    for module_name, module in target.named_modules(remove_duplicate=False):
+        prefix = f"{module_name}." if module_name else ""
+        for name, param in module._parameters.items():
+            if param is not None:
+                module._parameters[name] = source_params[prefix + name]
+
+
 def _is_weight_decay_exempt(module_, name, param, exclude):
     if getattr(param, "_no_weight_decay", False):
         return True
@@ -323,10 +352,15 @@ def mark_norms_for_sequence_parallel_grad_sync(module, neox_args):
         # if we aren't using sequence parallelism, this is a no-op
         return
 
+    # a norm weight shared by several layers (num_unique_layers) must get only one hook
+    seen = set()
     for module_ in module.modules():
         if "norm" in type(module_).__name__.lower():
             # this is a norm, we want to allreduce its weight grads across sequence parallel region
             for name, param in module_.named_parameters():
+                if id(param) in seen:
+                    continue
+                seen.add(id(param))
                 # Q/K norms set up their own TP grad handling.
                 if getattr(param, "skip_sequence_parallel_grad_sync", False):
                     continue

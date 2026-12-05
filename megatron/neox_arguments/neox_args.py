@@ -311,10 +311,11 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     num_unique_layers: int = None
     """
-    Number of unique transformer layers. num-layers should be divisible by this value. Currently only has an effect when pipe_parallel_size=0.
+    Number of unique transformer layers. num-layers should be divisible by this value. Layers that map to the same unique layer
+    (see param_sharing_style) share all their parameters, so they must have the same attention type and be either all MoE or all dense layers.
     """
 
-    param_sharing_style: str = "grouped"
+    param_sharing_style: Literal["grouped", "spaced"] = "grouped"
     """
     Ordering of the shared parameters. For example, for a num-layers=4 and --num-unique-layers=2, we will have the following ordering for two unique layers 1 and 2-: grouped: [1, 2, 1, 2] and spaced: [1, 1, 2, 2].
     """
