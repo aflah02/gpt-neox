@@ -1568,6 +1568,38 @@ class ParallelTransformerLayerPipe(ParallelTransformerLayer):
         return (output, *packed_metadata, attention_mask)
 
 
+class SharedParallelTransformerLayerPipe(ParallelTransformerLayerPipe):
+    """A ParallelTransformerLayerPipe whose parameters are reused at several depths
+    (num_unique_layers < num_layers).
+
+    Each depth needs its own KV cache. A forward pass runs the layer once per depth, always
+    in the same order, so the layer keeps one cache per depth and picks it by call order.
+    `num_uses` is the number of depths the layer runs at in its pipeline stage; GPT2ModelPipe
+    sets it once the layers are built.
+    """
+
+    num_uses = 1
+
+    @property
+    def layer_past(self):
+        return self._layer_pasts.get(self._use_index)
+
+    @layer_past.setter
+    def layer_past(self, value):
+        if value is None:
+            # set in __init__ and by clear_cache(): forget the cache of every depth
+            self._layer_pasts = {}
+            self._use_index = 0
+        else:
+            self._layer_pasts[self._use_index] = value
+
+    def forward(self, args):
+        output = super().forward(args)
+        if self.use_cache:
+            self._use_index = (self._use_index + 1) % self.num_uses
+        return output
+
+
 class ParallelLinearPipe(ParallelLinear):
     """Another helper class to pass presents through to the output when doing inference with a Pipe Parallel model"""
 

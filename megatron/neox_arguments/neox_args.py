@@ -311,12 +311,13 @@ class NeoXArgsModel(NeoXArgsTemplate):
 
     num_unique_layers: int = None
     """
-    Number of unique transformer layers. num-layers should be divisible by this value. Currently only has an effect when pipe_parallel_size=0.
+    Number of unique transformer layers. If smaller than num_layers, layers share parameters: num_layers must be divisible by this value, and param_sharing_style sets which layers share.
+    Each unique layer is built and initialized as the first layer that uses it, and the layers that share it must have the same attention type. Not supported with pipe_parallel_size > 1, RWKV layers or MoE.
     """
 
-    param_sharing_style: str = "grouped"
+    param_sharing_style: Literal["grouped", "spaced"] = "grouped"
     """
-    Ordering of the shared parameters. For example, for a num-layers=4 and --num-unique-layers=2, we will have the following ordering for two unique layers 1 and 2-: grouped: [1, 2, 1, 2] and spaced: [1, 1, 2, 2].
+    Ordering of the shared parameters when num_unique_layers < num_layers. For example, for num_layers=4 and num_unique_layers=2, we will have the following ordering for two unique layers 1 and 2: grouped: [1, 2, 1, 2] and spaced: [1, 1, 2, 2].
     """
 
     make_vocab_size_divisible_by: int = 128

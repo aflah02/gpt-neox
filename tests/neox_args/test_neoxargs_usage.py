@@ -38,6 +38,8 @@ def test_neoxargs_usage():
             "get",
             "pop",
             "get_deepspeed_main_args",
+            "get_unique_layer_index",
+            "shares_layer_parameters",
             'optimizer["params"]',
             "attention_config[layer_number]",
             "adlr_autoresume_object",

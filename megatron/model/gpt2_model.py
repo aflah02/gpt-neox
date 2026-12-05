@@ -20,7 +20,6 @@
 import math
 import torch
 import torch.nn as nn
-from collections import defaultdict
 
 from functools import partial
 from megatron.model.utils import (
@@ -39,6 +38,7 @@ from megatron import mpu
 from megatron.mpu import ParallelRelativePositionBias
 from megatron.model.transformer import (
     ParallelTransformerLayerPipe,
+    SharedParallelTransformerLayerPipe,
     NormPipe,
     ParallelLinearPipe,
     parallel_lm_logits,
@@ -119,6 +119,13 @@ def _post_transformer_block(args):
     return fn(args)
 
 
+def _set_shared_layer_uses(layers):
+    """Tells each shared transformer layer how many depths it runs at in `layers`."""
+    for layer in layers:
+        if isinstance(layer, SharedParallelTransformerLayerPipe):
+            layer.num_uses = sum(other is layer for other in layers)
+
+
 class GPT2ModelPipe(PipelineModule, torch.nn.Module):
     """GPT2Model adapted for pipeline parallelism.
 
@@ -170,6 +177,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             checkpointable_layers=[
                 "GMLPBlock",
                 "ParallelTransformerLayerPipe",
+                "SharedParallelTransformerLayerPipe",
                 "ParallelMambaResidualLayerPipe",
             ],
         )
@@ -206,6 +214,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             checkpointable_layers=[
                 "GMLPBlock",
                 "ParallelTransformerLayerPipe",
+                "SharedParallelTransformerLayerPipe",
                 "ParallelMambaResidualLayerPipe",
                 "RWKVResidualLayerPipe",
             ],
@@ -273,6 +282,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
             mark_weight_decay_group(rpe_emb.parameters(), "position_embeddings")
 
         # Transformer layers
+        shared_layer_specs = {}
         for i in range(self.neox_args.num_layers):
             layer_type = self.neox_args.attention_config[i]
             (
@@ -322,6 +332,10 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                         rotary=self.neox_args.pos_emb == "rotary",
                         use_cache=self.use_cache,
                     )
+                )
+            if self.neox_args.shares_layer_parameters():
+                self.specs[-1] = self._shared_layer_spec(
+                    i, self.specs[-1], shared_layer_specs
                 )
 
         # used to drop attention mask + reshape hidden states
@@ -374,6 +388,32 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 )
             )
 
+    def _shared_layer_spec(self, layer_number, spec, shared_layer_specs):
+        """
+        Returns the spec of the unique layer whose parameters layer `layer_number` uses: it is
+        made from the spec of the first layer that uses it, and stands at every depth that does.
+        """
+        unique = self.neox_args.get_unique_layer_index(layer_number)
+        if unique not in shared_layer_specs:
+            typename = spec.typename
+            if typename is ParallelTransformerLayerPipe:
+                # keeps one KV cache per depth
+                typename = SharedParallelTransformerLayerPipe
+            # DeepSpeed builds a tied module once per pipeline stage. Sharing is limited
+            # to a single stage, so no weights need syncing across stages.
+            shared_layer_specs[unique] = TiedLayerSpec(
+                f"shared_layer_{unique}",
+                typename,
+                *spec.module_args,
+                tied_weight_attr=[],
+                **spec.module_kwargs,
+            )
+        return shared_layer_specs[unique]
+
+    def _build(self):
+        super()._build()
+        _set_shared_layer_uses(self.forward_funcs)
+
     def _set_parallel_output(self, value):
         # sets the parallel output value of the final layer to value
         final_layer = list(self.forward_funcs)[-1]
@@ -416,19 +456,21 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
         :return:
         """
         layers = []
-        tied_layers = defaultdict(list)
+        tied_layers = {}
         for n, spec in enumerate(self.specs):
             if isinstance(spec, TiedLayerSpec):
-                if spec.key in tied_layers:
+                if spec.key not in tied_layers:
+                    # owner
+                    tied_layers[spec.key] = spec.build(log=False)
+                    layers.append(tied_layers[spec.key])
+                elif spec.forward_fn is None:
+                    # a layer that shares the parameters of an earlier one
+                    layers.append(tied_layers[spec.key])
+                else:
                     # receiver
                     layers.append(
-                        Lambda(lambda x: spec.forward_fn(tied_layers[spec.key][0], x))
+                        Lambda(partial(spec.forward_fn, tied_layers[spec.key]))
                     )
-                else:
-                    # owner
-                    module = spec.build(log=False)
-                    layers.append(module)
-                    tied_layers[spec.key].append(module)
             elif isinstance(spec, LayerSpec):
                 layers.append(spec.build(log=False))
             elif hasattr(spec, "__call__"):
@@ -436,6 +478,7 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
                 layers.append(Lambda(spec))
             else:
                 raise ValueError(f"Layer number {n} ({spec}) Not recognized")
+        _set_shared_layer_uses(layers)
         model = SequentialWrapper(
             layers,
             self.activation_checkpoint_interval,

@@ -1046,6 +1046,26 @@ class NeoXArgs(*BASE_CLASSES):
         else:
             return torch.float
 
+    def shares_layer_parameters(self):
+        """
+        returns True if some layers reuse the parameters of others (num_unique_layers < num_layers)
+        """
+        return self.num_unique_layers is not None and (
+            self.num_unique_layers < self.num_layers
+        )
+
+    def get_unique_layer_index(self, layer_number):
+        """
+        returns the index of the unique layer whose parameters layer `layer_number` (0-indexed) uses
+        """
+        if not self.shares_layer_parameters():
+            return layer_number
+        if self.param_sharing_style == "grouped":
+            return layer_number % self.num_unique_layers
+        if self.param_sharing_style == "spaced":
+            return layer_number // (self.num_layers // self.num_unique_layers)
+        raise ValueError(f"Unknown param_sharing_style: {self.param_sharing_style}")
+
     ############################################################################################################################
     # start of logging and output
 
@@ -1536,6 +1556,32 @@ class NeoXArgs(*BASE_CLASSES):
                     defined_properties[item] = source_class.__name__
         return True
 
+    def _validate_layer_sharing(self):
+        if self.pipe_parallel_size > 1:
+            # Shared layers spanning stages would need DeepSpeed's tied-module sync, which
+            # only reaches top-level attributes (like word_embeddings_weight), and with
+            # several tied modules its ranks create their process groups in different orders.
+            raise ValueError(
+                "num_unique_layers does not support pipe_parallel_size > 1"
+            )
+        if "rwkv" in self.attention_config:
+            raise ValueError("num_unique_layers does not support RWKV layers")
+        if self.moe_num_experts > 1:
+            raise ValueError("num_unique_layers does not support MoE")
+        # a shared layer is one module, so every layer that uses it must be of the same type
+        users = {}
+        for layer_number in range(self.num_layers):
+            unique = self.get_unique_layer_index(layer_number)
+            users.setdefault(unique, []).append(layer_number)
+        for unique, layer_numbers in users.items():
+            layer_types = [self.attention_config[i] for i in layer_numbers]
+            if len(set(layer_types)) > 1:
+                raise ValueError(
+                    f"Layers {layer_numbers} share the parameters of unique layer {unique} "
+                    f"(param_sharing_style: {self.param_sharing_style}), so they need the "
+                    f"same attention type, but attention_config gives them {layer_types}"
+                )
+
     def _validate_parameterization(self):
         name = self.parameterization
         if self.mup_base_hidden_size is None:
@@ -1574,9 +1620,7 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
-        unsupported_attention = sorted(
-            set(self.attention_config) - {"global", "flash"}
-        )
+        unsupported_attention = sorted(set(self.attention_config) - {"global", "flash"})
         if unsupported_attention:
             raise ValueError(
                 f"parameterization: {name} supports global and flash attention only. "
@@ -1729,13 +1773,12 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(error_message)
             return False
 
-        # Parameters sharing does not work with torch DDP.
         if (self.num_unique_layers is not None) and (self.num_layers is not None):
-            if not (self.num_unique_layers <= self.num_layers):
+            if not (1 <= self.num_unique_layers <= self.num_layers):
                 error_message = (
                     f"{FAIL}"
                     + self.__class__.__name__
-                    + ".validate_values() num-unique-layers must be smaller or equal num_layers"
+                    + ".validate_values() num-unique-layers must be at least 1 and smaller or equal num_layers"
                 )
                 logging.error(error_message)
                 raise ValueError(error_message)
@@ -1750,6 +1793,9 @@ class NeoXArgs(*BASE_CLASSES):
                 logging.error(error_message)
                 raise ValueError(error_message)
                 return False
+
+            if self.shares_layer_parameters():
+                self._validate_layer_sharing()
 
         if self.fp16_lm_cross_entropy and self.precision != "fp16":
             error_message = (
