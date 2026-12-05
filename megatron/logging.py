@@ -250,13 +250,25 @@ def training_log(
     model,
     optimizer,
     noise_scale_logger,
+    spike_skipped_iter=0,
+    spike_skipped_total=None,
 ):
-    """Log training information such as losses, timing, etc."""
+    """Log training information such as losses, timing, etc.
+
+    `skipped_iter` flags a step skipped for fp16 loss-scale overflow, whose loss is
+    left out of the interval averages. `spike_skipped_iter` flags a step skipped for
+    a loss or gradient-norm spike (`skip_step_on_spike`), whose loss is real and is
+    averaged as usual; `spike_skipped_total` counts those over the whole run.
+    """
 
     # Update losses.
     skipped_iters_key = "skipped iterations"
     total_loss_dict[skipped_iters_key] = (
         total_loss_dict.get(skipped_iters_key, 0) + skipped_iter
+    )
+    spike_skipped_iters_key = "spike-skipped iterations"
+    total_loss_dict[spike_skipped_iters_key] = (
+        total_loss_dict.get(spike_skipped_iters_key, 0) + spike_skipped_iter
     )
     got_nan_key = "got nan"
 
@@ -340,6 +352,23 @@ def training_log(
         tb_wandb_log(
             f"train/loss_scale",
             loss_scale,
+            iteration,
+            use_wandb=neox_args.use_wandb,
+            tensorboard_writer=neox_args.tensorboard_writer,
+            comet_experiment=neox_args.comet_experiment,
+        )
+    if spike_skipped_total is not None:
+        tb_wandb_log(
+            "train/spike_skipped",
+            spike_skipped_iter,
+            iteration,
+            use_wandb=neox_args.use_wandb,
+            tensorboard_writer=neox_args.tensorboard_writer,
+            comet_experiment=neox_args.comet_experiment,
+        )
+        tb_wandb_log(
+            "train/spike_skipped_total",
+            spike_skipped_total,
             iteration,
             use_wandb=neox_args.use_wandb,
             tensorboard_writer=neox_args.tensorboard_writer,
@@ -537,7 +566,7 @@ def training_log(
             )
 
         for key in total_loss_dict:
-            if key not in [skipped_iters_key, got_nan_key]:
+            if key not in [skipped_iters_key, spike_skipped_iters_key, got_nan_key]:
                 v = (
                     total_loss_dict[key].item()
                     if hasattr(total_loss_dict[key], "item")
@@ -551,10 +580,15 @@ def training_log(
         log_string += " number of skipped iterations: {:3d} |".format(
             total_loss_dict[skipped_iters_key]
         )
+        if spike_skipped_total is not None:
+            log_string += " number of spike-skipped iterations: {:3d} |".format(
+                total_loss_dict[spike_skipped_iters_key]
+            )
         log_string += " number of nan iterations: {:3d} |".format(
             total_loss_dict[got_nan_key]
         )
         total_loss_dict[skipped_iters_key] = 0
+        total_loss_dict[spike_skipped_iters_key] = 0
         total_loss_dict[got_nan_key] = 0
         print_rank_0(log_string)
         if report_memory_flag:

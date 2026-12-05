@@ -1784,6 +1784,49 @@ Training Arguments
     Changing the list changes the optimizer's parameter groups, so a run that resumes
     from a checkpoint saved with a different list needs `no_load_optim: true`.
 
+- **skip_step_on_spike**: bool
+
+    Default = False
+
+    Skip the optimizer update on any step whose training loss or gradient norm spikes far
+    above recent history, as in OLMo 3 pretraining (OLMo-core's `SkipStepOptimizer`).
+    Each checked value is compared with the earlier values in a rolling window of
+    `skip_step_window` steps, and the step is skipped if it exceeds their mean by more than
+    `skip_step_sigma` standard deviations. Only high values trigger a skip. A step's values
+    join the window before its check, and stay in it even if the step is skipped.
+
+    The check uses the data-parallel-averaged loss and the global gradient norm before
+    clipping, so every rank skips or steps together. A skipped step changes neither the
+    parameters nor the optimizer state: Adam's moments and its bias-correction step count
+    are untouched. The batch is still consumed, and the iteration count and learning-rate
+    schedule still advance.
+
+    Once checks have started, a NaN or infinite value also skips the step, but it is kept
+    out of the window. Steps skipped for fp16 loss-scale overflow are left out of the
+    window. The windows are saved in checkpoints, so a resumed run makes the same
+    decisions; `finetune` and `no_load_optim` start them empty. Each skip is printed, and
+    `train/spike_skipped` and `train/spike_skipped_total` are logged every step.
+
+- **skip_step_window**: int
+
+    Default = 128
+
+    Number of earlier steps that `skip_step_on_spike` compares each value with. Checks start
+    once half the window is filled, counting the current step.
+
+- **skip_step_sigma**: float
+
+    Default = 6.0
+
+    Threshold of `skip_step_on_spike`, in standard deviations above the mean of the window.
+
+- **skip_step_metrics**: typing.Optional[list]
+
+    Default = None
+
+    Values that `skip_step_on_spike` checks: `loss`, `grad_norm` or both. A spike in either
+    skips the step. Defaults to `["loss", "grad_norm"]`.
+
 - **checkpoint_activations**: bool
 
     Default = False

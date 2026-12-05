@@ -48,6 +48,9 @@ from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
 from pprint import pformat
 
+# client-state key of the skip_step_on_spike windows (megatron/skip_step.py)
+SPIKE_SKIPPER_KEY = "skip_step_on_spike"
+
 
 def check_checkpoint_args(neox_args, checkpoint_args):
     """Ensure fixed arguments for a model are the same for the input
@@ -203,6 +206,11 @@ def save_ds_checkpoint(iteration, model, neox_args):
     if neox_args.checkpoint_validation_with_forward_pass:
         logits = do_forward_pass(neox_args=neox_args, model=model)
         sd["checkpoint_validation_logits"] = logits
+
+    # rolling windows of skip_step_on_spike, so a resumed run makes the same decisions
+    spike_skipper = getattr(model, "spike_skipper", None)
+    if spike_skipper is not None:
+        sd[SPIKE_SKIPPER_KEY] = spike_skipper.state_dict()
 
     # checkpoint folder name
     tag = get_checkpoint_tag(iteration)
@@ -457,6 +465,17 @@ def load_checkpoint(
                         checkpoint_name
                     )
                 )
+
+    # skip_step_on_spike windows, which are training state like the optimizer's.
+    spike_skipper = getattr(model, "spike_skipper", None)
+    if spike_skipper is not None and load_optim_and_scheduler:
+        if SPIKE_SKIPPER_KEY in state_dict:
+            spike_skipper.load_state_dict(state_dict[SPIKE_SKIPPER_KEY])
+            print_rank_0(" > loaded skip_step_on_spike windows from checkpoint ...")
+        else:
+            print_rank_0(
+                " > checkpoint has no skip_step_on_spike windows, starting them empty ..."
+            )
 
     # rng states.
     if not neox_args.finetune and not neox_args.no_load_rng:

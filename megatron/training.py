@@ -62,6 +62,7 @@ from megatron.data.packed_sequence import (
 from megatron.initialize import initialize_megatron
 from megatron.learning_rates import AnnealingLR
 from megatron.logging import tb_wandb_log, training_log
+from megatron.skip_step import SpikeSkipper
 from megatron.utils import (
     OverflowMonitor,
     get_noise_scale_logger,
@@ -1200,6 +1201,15 @@ def setup_model_and_optimizer(neox_args, use_cache=False, iteration=None):
         model.total_params = get_total_params(model.module)
         print_rank_0(f' > total params: {"{:,}".format(model.total_params)}')
 
+        # Installed before loading a checkpoint, which restores its windows.
+        if neox_args.skip_step_on_spike and not neox_args.no_load_optim:
+            model.spike_skipper = SpikeSkipper(
+                model,
+                window=neox_args.skip_step_window,
+                sigma=neox_args.skip_step_sigma,
+                metrics=neox_args.skip_step_metrics,
+            )
+
         if neox_args.is_pipe_parallel:
             model.set_has_attention_mask(True)
             if neox_args.curriculum_learning:
@@ -1295,9 +1305,11 @@ def train_step(
         ):
             save_snapshot(neox_args)
     else:
+        spike_skipper = getattr(model, "spike_skipper", None)
+        lm_loss = None
         losses = []
         metric_dicts = defaultdict(list)
-        for _ in range(neox_args.gradient_accumulation_steps):
+        for micro_step in range(neox_args.gradient_accumulation_steps):
             # Forward model for one step.
             timers("forward").start()
             loss, metric_dict = forward_step(
@@ -1334,6 +1346,15 @@ def train_step(
                 and neox_args.iteration <= neox_args.profile_step_stop
             ):
                 torch.cuda.nvtx.range_pop()
+            # The spike check needs the batch's data-parallel-averaged loss before
+            # the optimizer step at the gradient accumulation boundary.
+            if (
+                spike_skipper is not None
+                and spike_skipper.uses_loss
+                and micro_step == neox_args.gradient_accumulation_steps - 1
+            ):
+                lm_loss = reduce_losses(losses).mean()
+                spike_skipper.set_loss(lm_loss)
             # Update parameters.
             if (
                 neox_args.profile
@@ -1365,7 +1386,9 @@ def train_step(
         reduce_metrics = {
             key: reduce_losses(metric_dicts[key]).mean() for key in metric_dicts.keys()
         }
-        reduce_metrics["lm_loss"] = reduce_losses(losses).mean()
+        if lm_loss is None:
+            lm_loss = reduce_losses(losses).mean()
+        reduce_metrics["lm_loss"] = lm_loss
 
     if neox_args.precision == "fp16" and model.optimizer.overflow:
         skipped_iter = 1
@@ -1449,6 +1472,9 @@ def train(
     # to monitor if we've skipped many iterations in a row and trigger an early exit
     overflow_monitor = OverflowMonitor(optimizer)
 
+    # skips optimizer steps on loss or gradient-norm spikes (if skip_step_on_spike)
+    spike_skipper = getattr(model, "spike_skipper", None)
+
     def evaluate_valid(iteration):
         prefix = "iteration {}".format(iteration)
         if isinstance(valid_data_iterator, dict):
@@ -1521,6 +1547,9 @@ def train(
         neox_args.iteration = iteration
         if neox_args.precision == "fp16":
             overflow_monitor.check(skipped_iter)  # check for repeated overflow
+        spike_skipped_iter = (
+            spike_skipper.report(iteration) if spike_skipper is not None else 0
+        )
         if neox_args.log_gradient_noise_scale:  # log noise scale if applicable
             noise_scale_logger.update()
 
@@ -1545,6 +1574,10 @@ def train(
             model=model,
             optimizer=optimizer,
             noise_scale_logger=noise_scale_logger,
+            spike_skipped_iter=spike_skipped_iter,
+            spike_skipped_total=(
+                spike_skipper.total_skipped if spike_skipper is not None else None
+            ),
         )
 
         # Checkpointing

@@ -354,6 +354,41 @@ def _validate_weight_decay_args(
         )
 
 
+def _validate_skip_step_args(skip_step_window, skip_step_sigma, skip_step_metrics):
+    """Validate the skip_step_on_spike options, whether or not it is enabled."""
+    from megatron.skip_step import SKIP_STEP_METRICS
+
+    if isinstance(skip_step_window, bool) or skip_step_window < 2:
+        raise ValueError(
+            f"`skip_step_window` must be an integer of at least 2, got {skip_step_window!r}."
+        )
+    if not (0 < skip_step_sigma < float("inf")):
+        raise ValueError(
+            f"`skip_step_sigma` must be positive and finite, got {skip_step_sigma!r}."
+        )
+    if skip_step_metrics is None:
+        return
+    if not skip_step_metrics:
+        raise ValueError(
+            "`skip_step_metrics` must name at least one of "
+            + ", ".join(repr(metric) for metric in SKIP_STEP_METRICS)
+            + "; leave it unset to check both."
+        )
+    unknown = [
+        metric for metric in skip_step_metrics if metric not in SKIP_STEP_METRICS
+    ]
+    if unknown:
+        raise ValueError(
+            f"Unknown `skip_step_metrics` value(s) {unknown}; choose from "
+            + ", ".join(repr(metric) for metric in SKIP_STEP_METRICS)
+            + "."
+        )
+    if len(set(skip_step_metrics)) != len(skip_step_metrics):
+        raise ValueError(
+            f"`skip_step_metrics` lists a metric more than once: {skip_step_metrics}."
+        )
+
+
 def _reject_renamed_args(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
@@ -1692,6 +1727,12 @@ class NeoXArgs(*BASE_CLASSES):
             no_weight_tying=self.no_weight_tying,
             pos_emb=self.pos_emb,
             moe_num_experts=self.moe_num_experts,
+        )
+
+        _validate_skip_step_args(
+            skip_step_window=self.skip_step_window,
+            skip_step_sigma=self.skip_step_sigma,
+            skip_step_metrics=self.skip_step_metrics,
         )
 
         if self.seq_length is not None:
