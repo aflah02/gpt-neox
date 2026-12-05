@@ -34,6 +34,7 @@ from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
 from megatron.model.activations import get_activation
+from megatron.model.blocksparse_attention import BlockSparseAttention
 from megatron.model.utils import (
     exists,
     get_fusion_type,
@@ -636,6 +637,7 @@ class ParallelSelfAttention(nn.Module):
         self.rope_fusion = neox_args.rope_fusion
         self.attention_type = neox_args.attention_config[layer_number]
         self.use_flash_attention = self.attention_type == "flash"
+        self.use_blocksparse_attention = self.attention_type == "blocksparse"
         self.use_triton = (
             self.use_flash_attention
             and self.pos_emb == "alibi"
@@ -665,6 +667,17 @@ class ParallelSelfAttention(nn.Module):
             self.flash_triton_fn = flash_attn_unpadded_unpacked_func_triton
             self.flash_qkv_fn = flash_attn_func
             self.flash_varlen_qkv_fn = flash_attn_varlen_func
+        elif self.use_blocksparse_attention:
+            self.blocksparse_attention = BlockSparseAttention(
+                num_heads=neox_args.num_attention_heads,
+                head_start=mpu.get_model_parallel_rank()
+                * self.num_attention_heads_per_partition,
+                block_size=neox_args.blocksparse_block_size,
+                num_local_blocks=neox_args.blocksparse_num_local_blocks,
+                vert_stride=neox_args.blocksparse_vert_stride,
+                homo_head_pattern=neox_args.blocksparse_homo_head_pattern,
+                softmax_scale=(coeff if coeff is not None else 1.0) / self.norm_factor,
+            )
         else:
             self.scale_mask_softmax = FusedScaleMaskSoftmax(
                 input_in_fp16=self.fp16,
@@ -1060,8 +1073,9 @@ class ParallelSelfAttention(nn.Module):
         # QK norm before repeating KV heads
         query_layer, key_layer = self.qk_norm(query_layer, key_layer)
 
-        # if not using Flash attention, we repeat K/V heads to match Q head counts
-        if not self.use_flash_attention:
+        # Flash and blocksparse attention handle GQA themselves; the others need
+        # K/V heads repeated to match Q head counts
+        if not (self.use_flash_attention or self.use_blocksparse_attention):
             key_layer = torch.repeat_interleave(
                 key_layer,
                 repeats=int(
@@ -1206,6 +1220,14 @@ class ParallelSelfAttention(nn.Module):
                 value_layer,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+            )
+        elif self.use_blocksparse_attention:
+            assert (
+                not is_packed
+            ), "blocksparse attention does not support packed sequences"
+            # [s, b, heads, hn] -> [b, heads, s, hn]
+            context_layer = self.blocksparse_attention(
+                *(x.permute(1, 2, 0, 3) for x in (query_layer, key_layer, value_layer))
             )
         else:
             context_layer = self.attention(

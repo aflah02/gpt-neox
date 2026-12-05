@@ -31,6 +31,7 @@ ATTENTION_TYPE_CHOICES = [
     "gmlp",
     "amlp",
     "flash",
+    "blocksparse",
     "rwkv",
     "mamba",
 ]
@@ -162,6 +163,33 @@ class NeoXArgsModel(NeoXArgsTemplate):
     """
     Number of earlier tokens each token attends to in sliding window attention. HF's
     `sliding_window` also counts the current token, so it is this value plus one.
+    """
+
+    blocksparse_block_size: int = 64
+    """
+    Number of tokens in each block of `blocksparse` attention layers. Matches HF Phi-3-small's
+    `blocksparse_block_size`. Sequence lengths don't need to be a multiple of it.
+    """
+
+    blocksparse_num_local_blocks: int = 16
+    """
+    In `blocksparse` attention layers, each query attends causally to this many of the most recent
+    blocks, its own block included. Matches HF Phi-3-small's `blocksparse_num_local_blocks`.
+    """
+
+    blocksparse_vert_stride: int = 8
+    """
+    In `blocksparse` attention layers, each query also attends causally to the vertical stripe of
+    blocks where `(block + head_offset + 1) % blocksparse_vert_stride == 0`, one block in every
+    `blocksparse_vert_stride`. Matches HF Phi-3-small's `blocksparse_vert_stride`.
+    """
+
+    blocksparse_homo_head_pattern: bool = False
+    """
+    If True, every head of a `blocksparse` attention layer uses the same stripes (head_offset 0).
+    If False, head h uses head_offset h * max(1, blocksparse_vert_stride // num_attention_heads),
+    counting the query heads of all tensor-parallel ranks. Matches HF Phi-3-small's
+    `blocksparse_homo_head_pattern`.
     """
 
     max_position_embeddings: int = None
@@ -297,13 +325,17 @@ class NeoXArgsModel(NeoXArgsTemplate):
     The first item in the list specifies the attention type(s), and should be a list of strings. The second item
     specifies the number of times to repeat those attention types in the full list.
 
-    attention type choices:  [global, "gmlp", "amlp", "flash", "mamba", "rwkv"]
+    attention type choices:  [global, "gmlp", "amlp", "flash", "blocksparse", "mamba", "rwkv"]
 
     So a 12 layer network with only global attention could be specified like:
         [[[`global`], 12]]
 
     or a 12 layer network with alternating global / flash like:
         [[[`global`, `flash`], 6]]
+
+    `blocksparse` is local plus vertical-stride block-sparse causal attention, set up with the
+    blocksparse_* arguments. Phi-3-small (32 layers) alternates it with flash, starting with blocksparse:
+        [[[`blocksparse`, `flash`], 16]]
 
     If none is specified, this defaults to
         [[[`global`], n_layers]]

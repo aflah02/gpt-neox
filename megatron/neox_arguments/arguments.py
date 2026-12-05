@@ -1418,6 +1418,9 @@ class NeoXArgs(*BASE_CLASSES):
                 self.hidden_dropout == 0.0
             ), "RWKV does not yet have dropout implemented"
 
+        if "blocksparse" in self.attention_config:
+            self._validate_blocksparse()
+
         if self.te_mha or self.te_fp8_mha:
             assert self.pos_emb in (
                 "rotary",
@@ -1468,10 +1471,11 @@ class NeoXArgs(*BASE_CLASSES):
             ), "num_kv_heads must evenly divide num_attention_heads and be no greater than it"
 
             if self.num_kv_heads < self.num_attention_heads:
-                assert all(
-                    (attn_type == "flash") or (attn_type == "global")
-                    for attn_type in self.attention_config
-                ), "GQA / MQA currently only compatible with Flash or standard global/sliding window Attention"
+                assert set(self.attention_config) <= {
+                    "flash",
+                    "global",
+                    "blocksparse",
+                }, "GQA / MQA currently only compatible with Flash, blocksparse or standard global/sliding window Attention"
                 assert (
                     self.num_kv_heads % self.model_parallel_size == 0
                 ), "Number of KV heads must be at least model_parallel_size for now!"
@@ -1575,12 +1579,35 @@ class NeoXArgs(*BASE_CLASSES):
                 f"parameterization: {name} does not support Transformer Engine attention"
             )
         unsupported_attention = sorted(
-            set(self.attention_config) - {"global", "flash"}
+            set(self.attention_config) - {"global", "flash", "blocksparse"}
         )
         if unsupported_attention:
             raise ValueError(
-                f"parameterization: {name} supports global and flash attention only. "
+                f"parameterization: {name} supports global, flash and blocksparse attention only. "
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
+            )
+
+    def _validate_blocksparse(self):
+        for name in (
+            "blocksparse_block_size",
+            "blocksparse_num_local_blocks",
+            "blocksparse_vert_stride",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        unsupported = []
+        if self.pos_emb in ("alibi", "rpe"):
+            unsupported.append(f"pos_emb {self.pos_emb}")
+        if self.attention_dropout > 0.0:
+            unsupported.append("attention_dropout > 0")
+        if self.sliding_window_width is not None:
+            unsupported.append("sliding_window_width")
+        if self.te_mha or self.te_fp8_mha:
+            unsupported.append("te_mha / te_fp8_mha")
+        if unsupported:
+            raise ValueError(
+                "blocksparse attention does not support " + ", ".join(unsupported)
             )
 
     def validate_values(self):
@@ -1613,9 +1640,12 @@ class NeoXArgs(*BASE_CLASSES):
                     "`attn_softmax_clipping` is not supported with "
                     "`te_mha` or `te_fp8_mha`."
                 )
-            if "flash" in self.attention_config:
+            unsupported = sorted(set(self.attention_config) & {"flash", "blocksparse"})
+            if unsupported:
                 raise ValueError(
-                    "`attn_softmax_clipping` is not supported by attention types: flash."
+                    "`attn_softmax_clipping` is not supported by attention types: "
+                    + ", ".join(unsupported)
+                    + "."
                 )
 
         # learning rate
