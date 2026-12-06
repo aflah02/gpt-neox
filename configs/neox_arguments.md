@@ -414,6 +414,7 @@ Model Arguments
     (fused or not). Applies to every norm built from `norm`, including the final
     norm; Q/K norms keep a plain weight. The name follows Transformer Engine's
     `zero_centered_gamma` and Megatron-Core's `layernorm_zero_centered_gamma`.
+    The Hugging Face checkpoint converters do not support it yet.
 
 - **use_qk_norm**: bool
 

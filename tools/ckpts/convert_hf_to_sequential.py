@@ -64,21 +64,11 @@ MULTI_GPU_ARGS = " ".join(
 )
 
 
-def norm_weight_to_neox(weight, zero_centered_gamma):
-    """HF GPT-NeoX's LayerNorm multiplies by its weight. With `zero_centered_gamma`,
-    NeoX stores that weight as an offset from 1, so 1 is subtracted (in fp32)."""
-    if zero_centered_gamma:
-        return (weight.float() - 1).to(weight.dtype)
-    return weight
-
-
-def convert_hf_to_sequential(hf_model, seq_state_dict, zero_centered_gamma=False):
+def convert_hf_to_sequential(hf_model, seq_state_dict):
     """Converts the weights of a HuggingFace model to neox 2.0 format.
 
     :param hf_model: the huggingface model
     :param seq_state_dict: the state dict of the equivalent neox model
-    :param zero_centered_gamma: whether the NeoX model stores norm weights as
-        offsets from 1 (NeoXArgs.zero_centered_gamma)
 
     returns the updated sequential state dict
     """
@@ -104,16 +94,13 @@ def convert_hf_to_sequential(hf_model, seq_state_dict, zero_centered_gamma=False
             neox_key = key.replace("mlp.dense_h_to_4h", "mlp.linear1").replace(
                 "mlp.dense_4h_to_h", "mlp.linear2"
             )
-            value = hf_layer_sd[key]
-            if key in ("input_layernorm.weight", "post_attention_layernorm.weight"):
-                value = norm_weight_to_neox(value, zero_centered_gamma)
-            seq_state_dict[f"sequential.{layer_seq}.{neox_key}"] = value
+            seq_state_dict[f"sequential.{layer_seq}.{neox_key}"] = hf_layer_sd[key]
 
     # Load final layer norm
     layer_seq = num_layers + 3
-    seq_state_dict[f"sequential.{layer_seq}.norm.weight"] = norm_weight_to_neox(
-        hf_model.gpt_neox.final_layer_norm.state_dict()["weight"], zero_centered_gamma
-    )
+    seq_state_dict[
+        f"sequential.{layer_seq}.norm.weight"
+    ] = hf_model.gpt_neox.final_layer_norm.state_dict()["weight"]
     seq_state_dict[
         f"sequential.{layer_seq}.norm.bias"
     ] = hf_model.gpt_neox.final_layer_norm.state_dict()["bias"]
@@ -338,15 +325,13 @@ def shard_pp_mp(num_mp_ranks, sequential, num_layers, split_bias=True):
     return layers_pp_mp
 
 
-def convert(hf_model, ckpt_dir, output_dir, zero_centered_gamma=False):
+def convert(hf_model, ckpt_dir, output_dir):
     """Converts a huggingface model to a NeoX checkpoint for different
         model parallel and pipeline parallel settings degrees.
 
     :param hf_model: the huggingface model
     :param ckpt_dir: the directory containing the NeoX checkpoint
     :param output_dir: the directory to save the converted checkpoint
-    :param zero_centered_gamma: whether the NeoX model stores norm weights as
-        offsets from 1 (NeoXArgs.zero_centered_gamma)
     returns None
     """
 
@@ -364,7 +349,7 @@ def convert(hf_model, ckpt_dir, output_dir, zero_centered_gamma=False):
 
     os.makedirs(output_dir, exist_ok=True)
     seq_state_dict = dict()
-    convert_hf_to_sequential(hf_model, seq_state_dict, zero_centered_gamma)
+    convert_hf_to_sequential(hf_model, seq_state_dict)
 
     if len(ckpts) == 1 and len(layers) == 0:
         # pp=0, mp=1
@@ -537,6 +522,12 @@ if __name__ == "__main__":
         neox_args = consume_neox_args2(args2)
     else:
         neox_args = NeoXArgs.from_ymls(args.config)
+    if neox_args.zero_centered_gamma:
+        raise NotImplementedError(
+            "zero_centered_gamma=True is not supported by this converter yet: NeoX "
+            "would store the norm weights as offsets from 1, and the Huggingface "
+            "GPT-NeoX norms hold the plain weight."
+        )
     neox_args.configure_distributed_args()
     neox_args.build_tokenizer()
     neox_args.initialize_tensorboard_writer()
@@ -603,12 +594,7 @@ if __name__ == "__main__":
         print("==========================================")
         print("Loaded Hugging Face model successfully!")
         print("==========================================")
-        convert(
-            hf_model,
-            ckpt_dir=ckpt_dir,
-            output_dir=args.output_dir,
-            zero_centered_gamma=neox_args.zero_centered_gamma,
-        )
+        convert(hf_model, ckpt_dir=ckpt_dir, output_dir=args.output_dir)
 
         if os.environ.get("OMPI_COMM_WORLD_RANK", "1") == "0":
             # cleanup temp dir

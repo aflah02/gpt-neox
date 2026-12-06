@@ -321,131 +321,14 @@ def test_fresh_zero_centered_layer_matches_fresh_plain_layer(monkeypatch, norm):
 # --- Hugging Face conversion ------------------------------------------------
 
 
-def randomize_norms(hf_model):
-    torch.manual_seed(0)
-    with torch.no_grad():
-        for name, param in hf_model.named_parameters():
-            if "norm" in name:
-                param.copy_(1 + 0.1 * torch.randn_like(param))
-
-
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    ("key", "shifted"),
-    [
-        ("input_layernorm.weight", True),
-        ("input_layernorm.scale", True),
-        ("mlp.layer_norm_weight", True),
-        ("norm.scale", True),
-        ("input_layernorm.bias", False),
-        ("mlp.layer_norm_bias", False),
-    ],
+    ("architecture", "norm"), [("neox", "layernorm"), ("llama", "rmsnorm")]
 )
-def test_export_shifts_norm_scales_but_not_biases(key, shifted):
-    from tools.ckpts.convert_neox_to_hf import norm_state_to_hf
-
-    state = 0.1 * torch.randn(HIDDEN, dtype=torch.bfloat16)
-    expected = state.float() + 1 if shifted else state
-    torch.testing.assert_close(norm_state_to_hf(key, state, True), expected)
-    assert norm_state_to_hf(key, state, False) is state
-
-
-@pytest.mark.cpu
-def test_gpt_neox_checkpoint_round_trips_through_zero_centered_neox(tmp_path):
-    from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
-    from tools.ckpts.convert_hf_to_sequential import convert_hf_to_sequential
+@pytest.mark.parametrize("key", ["zero-centered-gamma", "zero_centered_gamma"])
+def test_hf_export_rejects_zero_centered_gamma(tmp_path, architecture, norm, key):
     from tools.ckpts.convert_neox_to_hf import convert
 
-    hf_model = GPTNeoXForCausalLM(
-        GPTNeoXConfig(
-            vocab_size=512,  # CharLevelTokenizer
-            hidden_size=HIDDEN,
-            intermediate_size=4 * HIDDEN,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            max_position_embeddings=16,
-            tie_word_embeddings=False,
-        )
-    )
-    randomize_norms(hf_model)
-    hf_state = hf_model.state_dict()
-
-    neox_state = {}
-    convert_hf_to_sequential(hf_model, neox_state, zero_centered_gamma=True)
-    for neox_key, hf_key in [
-        (
-            "sequential.2.input_layernorm.weight",
-            "gpt_neox.layers.0.input_layernorm.weight",
-        ),
-        (
-            "sequential.2.post_attention_layernorm.weight",
-            "gpt_neox.layers.0.post_attention_layernorm.weight",
-        ),
-        ("sequential.4.norm.weight", "gpt_neox.final_layer_norm.weight"),
-    ]:
-        torch.testing.assert_close(neox_state[neox_key], hf_state[hf_key] - 1)
-    torch.testing.assert_close(
-        neox_state["sequential.4.norm.bias"], hf_state["gpt_neox.final_layer_norm.bias"]
-    )
-
-    ckpt_dir = tmp_path / "neox"
-    ckpt_dir.mkdir()
-    torch.save({"module": neox_state}, ckpt_dir / "mp_rank_00_model_states.pt")
-    config = {
-        "num-layers": 1,
-        "hidden-size": HIDDEN,
-        "num-attention-heads": 2,
-        "max-position-embeddings": 16,
-        "model-parallel-size": 1,
-        "tokenizer-type": "CharLevelTokenizer",
-        "norm": "layernorm",
-        "no-weight-tying": True,
-        "zero-centered-gamma": True,
-    }
-    exported = convert(
-        str(ckpt_dir), config, str(tmp_path / "hf"), sequential=True, precision="fp32"
-    ).state_dict()
-    for key, value in hf_state.items():
-        if key in exported:
-            torch.testing.assert_close(exported[key], value, msg=key)
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize("tp", [1, 2])
-def test_llama_import_subtracts_one_for_zero_centered_neox(monkeypatch, tp):
-    from transformers import LlamaConfig, LlamaForCausalLM
-    from tools.ckpts import convert_hf_llama_to_neox
-
-    hf_model = LlamaForCausalLM(
-        LlamaConfig(
-            vocab_size=64,
-            hidden_size=HIDDEN,
-            intermediate_size=16,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-            tie_word_embeddings=False,
-        )
-    )
-    randomize_norms(hf_model)
-    hf_state = hf_model.state_dict()
-    # convert_model reads the layer count from the script's module-level model.
-    monkeypatch.setattr(convert_hf_llama_to_neox, "model", hf_model, raising=False)
-
-    for zero_centered_gamma, shift in ((True, 1), (False, 0)):
-        ranks = convert_hf_llama_to_neox.convert_model(
-            hf_state, hf_model.config, tp, zero_centered_gamma
-        )
-        for rank in ranks:
-            for neox_key, hf_key in [
-                (
-                    "sequential.2.input_layernorm.scale",
-                    "model.layers.0.input_layernorm.weight",
-                ),
-                (
-                    "sequential.2.post_attention_layernorm.scale",
-                    "model.layers.0.post_attention_layernorm.weight",
-                ),
-                ("sequential.4.norm.scale", "model.norm.weight"),
-            ]:
-                torch.testing.assert_close(rank[neox_key], hf_state[hf_key] - shift)
+    config = {"norm": norm, "model-parallel-size": 1, key: True}
+    with pytest.raises(NotImplementedError, match="zero_centered_gamma"):
+        convert(str(tmp_path), config, str(tmp_path / "hf"), architecture=architecture)
