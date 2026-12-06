@@ -191,6 +191,17 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Use the fused RMS norm kernel when `norm` or `qk_norm` is `rmsnorm`.
     """
 
+    zero_centered_gamma: bool = False
+    """
+    Store each norm's learned scale as an offset from 1, initialized to 0, so the
+    norm multiplies by (1 + weight) instead of weight. This is LayerNorm1P as used
+    by Nemotron-4 and Minitron, and the way Gemma's RMSNorm stores its weight.
+    Requires `norm` to be "layernorm", "rmsnorm", "te_layernorm" or "te_rmsnorm"
+    (fused or not). Applies to every norm built from `norm`, including the final
+    norm; Q/K norms keep a plain weight. The name follows Transformer Engine's
+    `zero_centered_gamma` and Megatron-Core's `layernorm_zero_centered_gamma`.
+    """
+
     use_qk_norm: bool = False
     """
     Use QK Normalization

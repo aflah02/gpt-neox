@@ -138,7 +138,7 @@ Takes an HF Llama checkpoint and puts it into a NeoX-compatible format.
 Note that this does not support pipeline parallelism!
 
 ```
-usage: convert_hf_llama_to_neox.py [-h] [--tp TP] [--pp PP] [--model MODEL] [--model_path MODEL_PATH]
+usage: convert_hf_llama_to_neox.py [-h] [--tp TP] [--pp PP] [--model MODEL] [--model_path MODEL_PATH] [--zero_centered_gamma]
 
 options:
   -h, --help            show this help message and exit
@@ -147,4 +147,8 @@ options:
   --model MODEL         HF model name
   --model_path MODEL_PATH
                         Path to save model
+  --zero_centered_gamma
+                        Store norm weights as offsets from 1, for a NeoX config that sets zero_centered_gamma: true
 ```
+
+For models trained with `zero_centered_gamma`, `convert_neox_to_hf.py` reads the flag from the NeoX config and adds 1 back to the norm weights, since the HF GPT-NeoX, Llama and Mistral norms multiply by a plain weight. `convert_hf_to_sequential.py` subtracts 1 when the NeoX config sets the flag.

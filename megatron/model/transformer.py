@@ -512,7 +512,10 @@ class ParallelSelfAttention(nn.Module):
 
         # QK Normalization https://arxiv.org/abs/2302.05442
         if self.use_qk_norm:
-            norm, eps = get_norm(neox_args, self.qk_norm_name)
+            # zero_centered_gamma covers the layer and final norms, not Q/K norms.
+            norm, eps = get_norm(
+                neox_args, self.qk_norm_name, zero_centered_gamma=False
+            )
             # All neox norms reduce over the *last* dimension, so the normalized
             # size is expressed as a 1-D shape
 

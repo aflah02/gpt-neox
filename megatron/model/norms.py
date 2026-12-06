@@ -14,31 +14,52 @@
 
 from functools import partial
 import torch
+import torch.nn.functional as F
 from torch.nn import LayerNorm as LayerNorm
 
 
-def get_norm(neox_args, norm_type=None):
+def get_norm(neox_args, norm_type=None, zero_centered_gamma=None):
+    """Return the norm class (possibly a partial of it) and its epsilon.
+
+    norm_type: the norm to build; defaults to the `norm` NeoXArg.
+    zero_centered_gamma: store the learned scale as an offset from 1, initialized
+        to 0, so the norm multiplies by (1 + weight). Defaults to the
+        `zero_centered_gamma` NeoXArg; pass False for norms the flag does not
+        cover (the Q/K norms).
+    """
     norm_type = norm_type or neox_args.norm
+    if zero_centered_gamma is None:
+        zero_centered_gamma = neox_args.zero_centered_gamma
+    if zero_centered_gamma and norm_type in ("non_parametric_layernorm", "scalenorm"):
+        raise ValueError(
+            f"zero_centered_gamma is not supported with norm {norm_type!r}, which "
+            "has no per-channel scale"
+        )
+    kwargs = {}
     if norm_type == "rmsnorm":
         eps = neox_args.rms_norm_epsilon
         if neox_args.rmsnorm_fusion:
             from .fused_layer_norm import MixedFusedRMSNorm
 
             norm = MixedFusedRMSNorm
+            if zero_centered_gamma:
+                kwargs["apply_rmsnorm_1p"] = True
         else:
             norm = RMSNorm
+            if zero_centered_gamma:
+                kwargs["zero_centered_gamma"] = True
     elif norm_type == "layernorm":
         eps = neox_args.layernorm_epsilon
         if neox_args.layernorm_fusion:
             from .fused_layer_norm import MixedFusedLayerNorm
 
             norm = MixedFusedLayerNorm
+            if zero_centered_gamma:
+                kwargs["apply_layernorm_1p"] = True
         else:
-            norm = (
-                LayerNorm
-                if neox_args.use_bias_in_norms
-                else partial(LayerNorm, bias=False)
-            )
+            norm = LayerNorm1P if zero_centered_gamma else LayerNorm
+            if not neox_args.use_bias_in_norms:
+                kwargs["bias"] = False
     elif norm_type == "non_parametric_layernorm":
         eps = neox_args.layernorm_epsilon
         if neox_args.layernorm_fusion and norm_type == neox_args.norm:
@@ -55,18 +76,24 @@ def get_norm(neox_args, norm_type=None):
 
         norm = TERMSNorm
         eps = neox_args.rms_norm_epsilon
+        if zero_centered_gamma:
+            kwargs["zero_centered_gamma"] = True
     elif norm_type == "te_layernorm":
         from .transformer_engine import TELayerNorm
 
         norm = TELayerNorm
         eps = neox_args.layernorm_epsilon
+        if zero_centered_gamma:
+            kwargs["zero_centered_gamma"] = True
     else:
         raise ValueError(f"norm {norm_type} not recognized")
+    if kwargs:
+        norm = partial(norm, **kwargs)
     return norm, eps
 
 
 class RMSNorm(torch.nn.Module):
-    def __init__(self, dim, p=-1.0, eps=1e-8, bias=False):
+    def __init__(self, dim, p=-1.0, eps=1e-8, bias=False, zero_centered_gamma=False):
         """
             Root Mean Square Layer Normalization
         :param dim: model size
@@ -74,6 +101,8 @@ class RMSNorm(torch.nn.Module):
         :param eps:  epsilon value, default 1e-8
         :param bias: whether use bias term for RMSNorm, disabled by
             default because RMSNorm doesn't enforce re-centering invariance.
+        :param zero_centered_gamma: store the scale as an offset from 1,
+            initialized to 0, and multiply by (1 + scale), as Gemma's RMSNorm does.
         """
         super(RMSNorm, self).__init__()
 
@@ -81,8 +110,10 @@ class RMSNorm(torch.nn.Module):
         self.d = dim
         self.p = p
         self.bias = bias
+        self.zero_centered_gamma = zero_centered_gamma
 
-        self.scale = torch.nn.Parameter(torch.ones(dim))
+        init_scale = torch.zeros if zero_centered_gamma else torch.ones
+        self.scale = torch.nn.Parameter(init_scale(dim))
         self.register_parameter("scale", self.scale)
 
         if self.bias:
@@ -99,10 +130,28 @@ class RMSNorm(torch.nn.Module):
         variance = x.pow(2).mean(-1, keepdim=True)
         x_normed = x * torch.rsqrt(variance + self.eps)
 
+        scale = self.scale + 1 if self.zero_centered_gamma else self.scale
         if self.bias:
-            return self.scale * x_normed + self.offset
+            return scale * x_normed + self.offset
 
-        return (self.scale * x_normed).to(dtype)
+        return (scale * x_normed).to(dtype)
+
+
+class LayerNorm1P(LayerNorm):
+    """LayerNorm whose weight is stored as an offset from 1 and initialized to 0:
+    y = (x - mean) / sqrt(var + eps) * (1 + weight) + bias.
+
+    This is Nemotron's LayerNorm1P. Parameter names match `torch.nn.LayerNorm`.
+    """
+
+    def reset_parameters(self):
+        super().reset_parameters()
+        if self.elementwise_affine:
+            torch.nn.init.zeros_(self.weight)
+
+    def forward(self, x):
+        weight = self.weight + 1 if self.weight is not None else None
+        return F.layer_norm(x, self.normalized_shape, weight, self.bias, self.eps)
 
 
 class ScaleNorm(torch.nn.Module):

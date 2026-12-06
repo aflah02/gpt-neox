@@ -281,6 +281,19 @@ def get_key(loaded_config, key, default=None):
             return default
 
 
+def norm_state_to_hf(key, state, zero_centered_gamma):
+    """Convert one averaged NeoX norm parameter to the HF convention.
+
+    The HF GPT-NeoX, Llama and Mistral norms multiply by their weight. With
+    `zero_centered_gamma`, NeoX stores that weight as an offset from 1, so 1 is
+    added back to every scale (biases are unchanged). The 1 is added in fp32, and
+    `load_state_dict` then rounds the result once to the export precision.
+    """
+    if zero_centered_gamma and not key.endswith("bias"):
+        return state.float() + 1
+    return state
+
+
 def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1):
     """take in a loaded yaml from NeoX and assign relevant values to HF config.
     Returns: GPTNeoXConfig() object
@@ -569,6 +582,7 @@ def convert(
 
     mp_partitions = get_key(loaded_config, "model-parallel-size")
     gpt_j_residual = get_key(loaded_config, "gpt-j-residual", False)
+    zero_centered_gamma = get_key(loaded_config, "zero-centered-gamma", False)
 
     # Sequential saves all model states from an MP rank in one file.
     # so we only load the MP ranks only once and index into them with get_state().
@@ -666,11 +680,19 @@ def convert(
 
         # average layernorm stats over mp ranks
         for key, hf_key in ARCH["NORM_KEYS"].items():
-            state_dict[hf_key] = sum(
-                get_state(
-                    loaded_tp_ranks, key, layer_idx=layer_i + 2, sequential=sequential
+            state_dict[hf_key] = norm_state_to_hf(
+                key,
+                sum(
+                    get_state(
+                        loaded_tp_ranks,
+                        key,
+                        layer_idx=layer_i + 2,
+                        sequential=sequential,
+                    )
                 )
-            ) / len(loaded_tp_ranks)
+                / len(loaded_tp_ranks),
+                zero_centered_gamma,
+            )
 
         # LinearWithTPMerge
         for key, hf_key in ARCH["COLUMN_PARALLEL_LINEAR_KEYS"].items():
@@ -742,14 +764,19 @@ def convert(
     # Load final layer norm
     norm_state_dict = {}
     for key, hf_key in ARCH["FINAL_NORM_KEYS"].items():
-        norm_state_dict[hf_key] = sum(
-            get_state(
-                loaded_tp_ranks,
-                key,
-                layer_idx=get_key(loaded_config, "num-layers") + 3,
-                sequential=sequential,
+        norm_state_dict[hf_key] = norm_state_to_hf(
+            key,
+            sum(
+                get_state(
+                    loaded_tp_ranks,
+                    key,
+                    layer_idx=get_key(loaded_config, "num-layers") + 3,
+                    sequential=sequential,
+                )
             )
-        ) / len(loaded_tp_ranks)
+            / len(loaded_tp_ranks),
+            zero_centered_gamma,
+        )
 
     if architecture == "neox":
         final_layer_norm = hf_transformer.final_layer_norm

@@ -295,6 +295,9 @@ def _validate_qk_norm_args(
         )
 
 
+# Norms with a per-channel scale that `zero_centered_gamma` can store as an offset from 1.
+ZERO_CENTERED_GAMMA_NORMS = ("layernorm", "rmsnorm", "te_layernorm", "te_rmsnorm")
+
 DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
 WEIGHT_DECAY_EXCLUDE_GROUPS = (
     *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
@@ -1855,6 +1858,13 @@ class NeoXArgs(*BASE_CLASSES):
             raise ValueError(
                 "bias_gelu_fusion=True requires use_bias_in_mlp=True for GELU. "
                 "Set bias_gelu_fusion=False to use GELU without an MLP bias."
+            )
+
+        if self.zero_centered_gamma and self.norm not in ZERO_CENTERED_GAMMA_NORMS:
+            raise ValueError(
+                f"zero_centered_gamma=True is not supported with norm={self.norm!r}, "
+                "which has no per-channel scale. Use one of "
+                f"{', '.join(repr(norm) for norm in ZERO_CENTERED_GAMMA_NORMS)}."
             )
 
         norms = {self.norm}

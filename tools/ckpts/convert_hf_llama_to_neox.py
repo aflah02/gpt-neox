@@ -5,7 +5,15 @@ import os
 import tqdm
 
 
-def convert_model(hf_state_dict, hf_config, tp_ranks):
+def norm_weight_to_neox(weight, zero_centered_gamma):
+    """HF Llama's RMSNorm multiplies by its weight. With `zero_centered_gamma`,
+    NeoX stores that weight as an offset from 1, so 1 is subtracted (in fp32)."""
+    if zero_centered_gamma:
+        return (weight.float() - 1).to(weight.dtype)
+    return weight.clone().detach()
+
+
+def convert_model(hf_state_dict, hf_config, tp_ranks, zero_centered_gamma=False):
     conv_state_dicts = [{} for _ in range(tp_ranks)]
     # get embeddings...
     for i, chunk in enumerate(
@@ -131,26 +139,26 @@ def convert_model(hf_state_dict, hf_config, tp_ranks):
         )
         # --- norm ---
         for i in range(tp_ranks):
-            conv_state_dicts[i][f"sequential.{layer_num+2}.input_layernorm.scale"] = (
-                hf_state_dict[f"model.layers.{layer_num}.input_layernorm.weight"]
-                .clone()
-                .detach()
+            conv_state_dicts[i][
+                f"sequential.{layer_num+2}.input_layernorm.scale"
+            ] = norm_weight_to_neox(
+                hf_state_dict[f"model.layers.{layer_num}.input_layernorm.weight"],
+                zero_centered_gamma,
             )
             conv_state_dicts[i][
                 f"sequential.{layer_num+2}.post_attention_layernorm.scale"
-            ] = (
+            ] = norm_weight_to_neox(
                 hf_state_dict[
                     f"model.layers.{layer_num}.post_attention_layernorm.weight"
-                ]
-                .clone()
-                .detach()
+                ],
+                zero_centered_gamma,
             )
 
     # Get final ln/linear....
     index = model.model.config.num_hidden_layers + 3
     for i in range(tp_ranks):
-        conv_state_dicts[i][f"sequential.{index}.norm.scale"] = (
-            hf_state_dict["model.norm.weight"].clone().detach()
+        conv_state_dicts[i][f"sequential.{index}.norm.scale"] = norm_weight_to_neox(
+            hf_state_dict["model.norm.weight"], zero_centered_gamma
         )
     # Tied models reuse the embedding as the output layer
     if hf_config.tie_word_embeddings:
@@ -184,6 +192,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--model_path", type=str, default=None, help="Path to save model"
     )
+    parser.add_argument(
+        "--zero_centered_gamma",
+        action="store_true",
+        help="Store norm weights as offsets from 1, for a NeoX config that sets "
+        "zero_centered_gamma: true",
+    )
     args = parser.parse_args()
     assert args.pp == 0, "Pipeline parallelism not supported yet"
     tokenizer = AutoTokenizer.from_pretrained(args.model).save_pretrained(
@@ -200,7 +214,9 @@ if __name__ == "__main__":
     with open(f"{args.model_path}/latest", "w") as f:
         f.write("0")
     # Convert the model...
-    tp_state_dicts = convert_model(state_dict, model.model.config, args.tp)
+    tp_state_dicts = convert_model(
+        state_dict, model.model.config, args.tp, args.zero_centered_gamma
+    )
     for i in range(args.tp):
         torch.save(
             {
