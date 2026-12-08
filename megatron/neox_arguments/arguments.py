@@ -658,6 +658,19 @@ class NeoXArgs(*BASE_CLASSES):
             help="Optionally overwrite eval tasks to run for eval.py",
         )
         group.add_argument(
+            "--eval_num_fewshot",
+            type=int,
+            default=None,
+            help="Number of few-shot examples for eval tasks. If None is provided, uses each task's own default.",
+        )
+        group.add_argument(
+            "--eval_tasks_include_path",
+            type=str,
+            nargs="+",
+            default=None,
+            help="Folders of custom lm_eval task YAMLs to search together with the built-in tasks.",
+        )
+        group.add_argument(
             "--iteration",
             type=int,
             default=None,

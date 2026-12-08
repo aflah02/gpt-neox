@@ -1661,7 +1661,9 @@ def evaluate(
                 forward_step_fn,
                 neox_args,
                 eval_tasks=neox_args.eval_tasks,
+                num_fewshot=neox_args.eval_num_fewshot,
                 limit=neox_args.eval_tasks_limit,
+                include_path=neox_args.eval_tasks_include_path,
             ).get("results")
         )
     # Move model back to the train mode.

@@ -28,6 +28,9 @@ from megatron import mpu
 from megatron.text_generation_utils import generate_samples_from_prompt
 from megatron.utils import print_rank_0
 
+# lm_eval's default fewshot_random_seed, so NeoX picks the same few-shot examples
+FEWSHOT_SEED = 1234
+
 
 class EvalHarnessAdapter(TemplateLM):
     """Runs a NeoX model on lm-evaluation-harness tasks."""
@@ -196,7 +199,14 @@ class EvalHarnessAdapter(TemplateLM):
         return torch.cat(gathered)[:batch_size]
 
     @torch.no_grad()
-    def run_eval(self, eval_tasks=None, num_fewshot=0, bootstrap_iters=2, limit=None):
+    def run_eval(
+        self,
+        eval_tasks=None,
+        num_fewshot=None,
+        bootstrap_iters=2,
+        limit=None,
+        include_path=None,
+    ):
         was_training = self.model.training
         self.model.eval()
         in_micro_batches = getattr(self.model, "micro_batches", 1)
@@ -212,7 +222,7 @@ class EvalHarnessAdapter(TemplateLM):
                 "triviaqa",
             ]
 
-        task_manager = TaskManager()
+        task_manager = TaskManager(include_path=include_path)
         task_names = task_manager.match_tasks(eval_tasks)
         assert task_names, f"No lm_eval tasks match {eval_tasks}"
         print_rank_0(f"Found tasks: {task_names}")
@@ -224,11 +234,15 @@ class EvalHarnessAdapter(TemplateLM):
         if self.is_local_main:
             torch.distributed.barrier()
 
+        # Same rules as lm_eval's simple_evaluate: num_fewshot overrides a task's
+        # default unless the task is fixed at 0, and a task with no default runs 0-shot
         for task in task_dict["tasks"].values():
             if num_fewshot is not None and task.get_config("num_fewshot") != 0:
                 task.set_config(key="num_fewshot", value=num_fewshot)
             elif task.get_config("num_fewshot") is None:
                 task.set_config(key="num_fewshot", value=0)
+            # Unseeded, lm_eval draws different few-shot examples on every run
+            task.set_fewshot_seed(seed=FEWSHOT_SEED)
 
         results = evaluator.evaluate(
             lm=self,
@@ -249,6 +263,7 @@ class EvalHarnessAdapter(TemplateLM):
             "device": str(self.device),
             "limit": limit,
             "bootstrap_iters": bootstrap_iters,
+            "fewshot_seed": FEWSHOT_SEED,
         }
         results["git_hash"] = get_git_commit_hash()
 
@@ -264,9 +279,10 @@ def run_eval_harness(
     neox_args,
     batch_size=None,
     eval_tasks=None,
-    num_fewshot=0,
+    num_fewshot=None,
     bootstrap_iters=2,
     limit=None,
+    include_path=None,
 ):
     print_rank_0("Running evaluation harness...")
     adapter = EvalHarnessAdapter(
@@ -277,4 +293,5 @@ def run_eval_harness(
         num_fewshot=num_fewshot,
         bootstrap_iters=bootstrap_iters,
         limit=limit,
+        include_path=include_path,
     )

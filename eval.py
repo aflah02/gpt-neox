@@ -40,8 +40,10 @@ def main(input_args=None, overwrite_values=None):
         forward_step,
         neox_args,
         eval_tasks=neox_args.eval_tasks,
+        num_fewshot=neox_args.eval_num_fewshot,
         bootstrap_iters=10000,
         limit=neox_args.eval_tasks_limit,
+        include_path=neox_args.eval_tasks_include_path,
     )
     if neox_args.rank == 0:
         init_wandb(neox_args=neox_args)

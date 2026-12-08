@@ -1208,6 +1208,20 @@ Text Generation arguments
 
     Number of examples per lm_eval_harness task. None runs every example.
 
+- **eval_num_fewshot**: int
+
+    Default = None
+
+    Number of few-shot examples for lm_eval_harness tasks. None uses each task's own default (0 if it has none), as lm_eval does.
+    A task whose config sets num_fewshot to 0 always runs zero-shot. Few-shot examples are drawn with lm_eval's default seed (1234).
+
+- **eval_tasks_include_path**: typing.Union[str, list]
+
+    Default = None
+
+    Folder, or list of folders, of custom lm_eval_harness task YAMLs, searched together with lm_eval's built-in tasks.
+    A custom task with the same name as a built-in one replaces it. Every node must be able to read these folders.
+
 ## NeoXArgsTokenizer
 
 Tokenizer Arguments
