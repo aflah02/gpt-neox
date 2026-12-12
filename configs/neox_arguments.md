@@ -808,6 +808,24 @@ Model Arguments
     residual add in transformer layers (see residual_stream_multiplier). Under completep it also
     multiplies the depth multiplier. Granite's HF residual_multiplier maps to this.
 
+- **embedding_multiplier**: float
+
+    Default = 1.0
+
+    Multiply the token embeddings by this value before learned position or token-type embeddings
+    are added, in every parameterization. Like HF, it scales the embedding output, not the
+    embedding weights, so a tied output layer is unaffected. Under mup and completep it composes
+    with mup_embedding_mult. Granite uses its HF config's embedding_multiplier, and Gemma uses
+    sqrt(hidden_size). Must be greater than zero.
+
+- **embedding_multiplier_dtype_rounding**: bool
+
+    Default = False
+
+    Round embedding_multiplier to the token embeddings' dtype before multiplying, as HF Gemma
+    does, for parity with HF Gemma. In bf16, Gemma 7B's sqrt(3072) = 55.4256 becomes 55.5.
+    Has no effect in fp32, or when embedding_multiplier is 1.0.
+
 - **use_bias_in_norms**: bool
 
     Default = True

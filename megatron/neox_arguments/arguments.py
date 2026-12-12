@@ -1723,7 +1723,11 @@ class NeoXArgs(*BASE_CLASSES):
         if self.parameterization != "sp":
             self._validate_parameterization()
 
-        for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
+        for name in (
+            "residual_stream_multiplier",
+            "residual_branch_multiplier",
+            "embedding_multiplier",
+        ):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be greater than zero")
 

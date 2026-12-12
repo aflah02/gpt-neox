@@ -56,7 +56,11 @@ class Embedding(torch.nn.Module):
             neox_args.sequence_parallel
         )  # if we are using sequence parallelism, then we'll want to scatter our inputs across the seqlen dim across TP ranks
 
-        self.embedding_multiplier = (
+        self.embedding_multiplier = neox_args.embedding_multiplier
+        self.embedding_multiplier_dtype_rounding = (
+            neox_args.embedding_multiplier_dtype_rounding
+        )
+        self.mup_embedding_mult = (
             neox_args.mup_embedding_mult if neox_args.parameterization != "sp" else 1.0
         )
         self.mup_rp_embedding_mult = neox_args.mup_rp_embedding_mult
@@ -151,6 +155,12 @@ class Embedding(torch.nn.Module):
     def forward(self, input_ids, position_ids, tokentype_ids=None):
         # Embeddings.
         words_embeddings = self.word_embeddings(input_ids)
+        if self.embedding_multiplier != 1.0:
+            multiplier = self.embedding_multiplier
+            if self.embedding_multiplier_dtype_rounding:
+                # HF Gemma rounds its multiplier to the activation dtype first
+                multiplier = words_embeddings.new_tensor(multiplier)
+            words_embeddings = words_embeddings * multiplier
         if self.use_pos_emb and self.embedding_type in ["learned", "sinusoidal"]:
             if self.opt_pos_emb_offset:
                 # The caller supplies absolute positions, including cached decode steps.
@@ -170,8 +180,8 @@ class Embedding(torch.nn.Module):
         # Dropout.
         embeddings = self.embedding_dropout(embeddings)
 
-        if self.embedding_multiplier != 1.0:
-            embeddings = embeddings * self.embedding_multiplier
+        if self.mup_embedding_mult != 1.0:
+            embeddings = embeddings * self.mup_embedding_mult
 
         if self.sequence_parallel:
             # TODO: megatron-lm does dropout using the scattered embs. This would save a tiny bit of time, perhaps?
