@@ -35,6 +35,10 @@ from typing import Dict, Optional
 
 from megatron import mpu
 
+# Key of the metadata in each checkpoint's mp_rank_*_model_states.pt.
+RESHARDING_KEY = "neox_resharding"
+RESHARDING_VERSION = 1
+
 PIPE_NAMING = "pipe"
 SEQUENTIAL_NAMING = "sequential"
 NAMINGS = (PIPE_NAMING, SEQUENTIAL_NAMING)
@@ -402,3 +406,47 @@ def validate_target_layout(metadata: dict, tp: int, pipe_parallel_size: int) -> 
         raise ValueError(
             f"Can't reshard this checkpoint to {target}:\n- " + "\n- ".join(errors)
         )
+
+
+# ------------------------------------------------------------------ metadata
+
+
+def get_resharding_metadata(neox_args, module) -> dict:
+    """What the resharding converter needs from a checkpoint: the layout it was
+    saved with, the config rules a new layout must meet, and a spec of every
+    parameter of `module` (this rank's pipeline stage).
+
+    Never raises: a model it can't describe still saves, with the reason in
+    place of the specs, and the converter reports it.
+    """
+    try:
+        naming = PIPE_NAMING if neox_args.is_pipe_parallel else SEQUENTIAL_NAMING
+        tied_embedding_index = None if neox_args.no_weight_tying else 0
+        tp = mpu.get_model_parallel_world_size()
+        tokenizer = getattr(neox_args, "tokenizer", None)
+        return {
+            "version": RESHARDING_VERSION,
+            "naming": naming,
+            "tied_embedding_index": tied_embedding_index,
+            "layout": {
+                "tp": tp,
+                "pp": neox_args.pipe_parallel_size,
+                "dp": mpu.get_data_parallel_world_size(),
+            },
+            "vocab": {
+                "size": getattr(tokenizer, "vocab_size", None),
+                "padded": neox_args.padded_vocab_size,
+                "divisible_by": neox_args.make_vocab_size_divisible_by,
+            },
+            "train_batch_size": neox_args.train_batch_size,
+            "constraints": model_constraints(neox_args),
+            "params": build_param_specs(module, tp, naming, tied_embedding_index),
+        }
+    except Exception as e:
+        from megatron import print_rank_0
+
+        print_rank_0(
+            "WARNING: this checkpoint can't be resharded to another parallel "
+            f"layout: {type(e).__name__}: {e}"
+        )
+        return {"version": RESHARDING_VERSION, "error": f"{type(e).__name__}: {e}"}

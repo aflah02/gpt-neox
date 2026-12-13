@@ -44,6 +44,7 @@ from glob import glob
 from megatron import mpu
 from megatron import print_rank_0
 from megatron.model.norms import get_norm
+from megatron.resharding import RESHARDING_KEY, get_resharding_metadata
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
@@ -217,6 +218,9 @@ def save_ds_checkpoint(iteration, model, neox_args):
             "tokenizer_type": neox_args.tokenizer_type,
             "model_parallel_size": neox_args.model_parallel_size,
         },
+        # Layout-independent description of the parameters, so the checkpoint
+        # can be resharded to another TP/PP/DP layout (tools/ckpts/reshard_checkpoint.py).
+        RESHARDING_KEY: get_resharding_metadata(neox_args, model.module),
     }
     # optimizer and lr scheduler states.
     if neox_args.no_save_optim:

@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from megatron import mpu
+from megatron.checkpointing import save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import (
     ParallelLinear,
@@ -31,6 +32,7 @@ from megatron.model.transformer import (
 from megatron.neox_arguments import NeoXArgs
 from megatron.resharding import (
     PIPE_NAMING,
+    RESHARDING_KEY,
     SEQUENTIAL_NAMING,
     build_param_specs,
     canonical_param_name,
@@ -530,3 +532,65 @@ def test_padded_vocab_size_matches_the_tokenizer(vocab, divisible_by, tp, padded
     )
     assert _vocab_size_with_padding(vocab, args) == padded
     assert padded_vocab_size(vocab, divisible_by, tp) == padded
+
+
+# ---------------------------------------------------------------- saved metadata
+
+
+@pytest.fixture
+def saving_model(monkeypatch):
+    """A stand-in DeepSpeed engine that keeps the state it is asked to save."""
+    saved = {}
+    model = SimpleNamespace(
+        save_zero_checkpoint=True,
+        save_checkpoint=lambda path, tag, client_state: saved.update(client_state),
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda: 4)
+    return model, saved
+
+
+def test_checkpoints_save_the_resharding_metadata(tp2, saving_model):
+    model, saved = saving_model
+    args = _neox_args(
+        activation="swiglu",
+        pipe_parallel_size=1,
+        padded_vocab_size=64,
+        no_save_rng=True,
+    )
+    model.module = _mlp(args)
+    save_ds_checkpoint(7, model, args)
+    metadata = saved[RESHARDING_KEY]
+    assert metadata["naming"] == PIPE_NAMING
+    assert metadata["layout"] == {"tp": 2, "pp": 1, "dp": 4}
+    assert metadata["vocab"]["padded"] == 64
+    assert metadata["constraints"]["tp_must_divide"]["num_attention_heads"] == 4
+    assert metadata["params"]["linear1.weight"]["parts"] is not None
+    assert metadata["params"] == build_param_specs(model.module, 2, PIPE_NAMING)
+
+
+def test_sequential_models_save_canonical_names(tp2, saving_model):
+    model, saved = saving_model
+    args = _neox_args(pipe_parallel_size=0, no_save_rng=True)
+    model.module = torch.nn.Module()
+    embedding = mpu.VocabParallelEmbedding(args, 64, 32)
+    model.module.sequential = torch.nn.Sequential(embedding, _mlp(args))
+    save_ds_checkpoint(7, model, args)
+    metadata = saved[RESHARDING_KEY]
+    assert metadata["naming"] == SEQUENTIAL_NAMING
+    assert metadata["tied_embedding_index"] == 0
+    assert metadata["params"].keys() == {
+        "tied_modules.embed.weight",
+        "1.linear1.weight",
+        "1.linear1.bias",
+        "1.linear2.weight",
+        "1.linear2.bias",
+    }
+
+
+def test_saving_never_fails_on_a_model_it_cant_describe(tp2, saving_model):
+    model, saved = saving_model
+    args = _neox_args(pipe_parallel_size=0, no_save_rng=True)
+    model.module = _mlp(args)  # Not named like the sequential model.
+    save_ds_checkpoint(7, model, args)
+    assert "not a sequential model parameter name" in saved[RESHARDING_KEY]["error"]
