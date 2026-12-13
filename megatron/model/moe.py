@@ -52,8 +52,15 @@ class ParallelDroplessMLP(torch.nn.Module):
         # so that we can pass it to radix sort
         self.sort_end_bit = max(int(np.ceil(np.log2(self.num_experts))), 1)
 
-        # decide which parallel grouped MLP implementation to use
-        self.mlp = ParallelGroupedMLP(
+        # decide which parallel grouped MLP implementation to use. SiTU-GLU
+        # experts are gated, with w1 (gate), w3 (up) and w2 (down) as in Kimi
+        # K3. Every other activation keeps the ungated w1/w2 experts, so
+        # existing MoE configs and checkpoints are unchanged.
+        if neox_args.activation == "situglu":
+            grouped_mlp_cls = ParallelGroupedLLaMAMLP
+        else:
+            grouped_mlp_cls = ParallelGroupedMLP
+        self.mlp = grouped_mlp_cls(
             neox_args=neox_args,
             init_method=init_method,
             output_layer_init_method=output_layer_init_method,

@@ -588,13 +588,15 @@ Model Arguments
 
     Pad the vocab size to be divisible by this value. This is added for computational efficiency reasons.
 
-- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu']
+- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu', 'situglu']
 
     Default = gelu
 
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu", "situglu"]
 
     "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
+
+    "situglu" is Kimi K3's gated activation (SiTU-GLU), situ_beta * tanh(gate / situ_beta) * sigmoid(gate) * situ_linear_beta * tanh(x / situ_linear_beta), with half-precision inputs computed in fp32. It also works with MoE, whose experts it makes gated: separate gate (w1) and up (w3) projections, each intermediate_size wide (without the 2/3 scaling dense layers apply).
 
 - **use_flashattn_swiglu**: bool
 
@@ -607,6 +609,18 @@ Model Arguments
     Default = None
 
     Clamping bound for activation="gegelu" (Phi-3-small uses 20). The gate half is clamped to at most gegelu_limit and the linear half to [-gegelu_limit, gegelu_limit]; infinite values are left unclamped. None (the default) disables clamping. Must be positive, and can only be set with activation="gegelu".
+
+- **situ_beta**: float
+
+    Default = None
+
+    Bound of the gate's tanh for activation="situglu" (Kimi K3 uses 4): the gate half goes through situ_beta * tanh(gate / situ_beta) * sigmoid(gate). Required with activation="situglu", must be positive, and can only be set with it.
+
+- **situ_linear_beta**: float
+
+    Default = None
+
+    Bound of the up (linear) half for activation="situglu" (Kimi K3 uses 25): it goes through situ_linear_beta * tanh(x / situ_linear_beta). None (the default) leaves the up half unbounded. Must be positive, and can only be set with activation="situglu".
 
 - **scaled_upper_triang_masked_softmax_fusion**: bool
 

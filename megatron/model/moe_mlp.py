@@ -16,7 +16,7 @@
 # limitations under the License.
 
 import torch
-from megatron.model.activations import get_activation
+from megatron.model.activations import get_activation, situglu
 
 from megatron.mpu.layers import _initialize_affine_weight_gpu
 from megatron.mpu.initialize import get_model_parallel_world_size
@@ -336,6 +336,11 @@ class ParallelGroupedLLaMAMLP(torch.nn.Module):
 
         self.activation_func, self.activation_fn_is_gated = get_activation(neox_args)
         self.activation_type = neox_args.activation
+        # SiTU-GLU also bounds the up half, so it can't be written as
+        # activation_func(w1_out) * w3_out.
+        self.use_situglu = neox_args.activation == "situglu"
+        self.situ_beta = neox_args.situ_beta
+        self.situ_linear_beta = neox_args.situ_linear_beta
 
         self.multiple_of = multiple_of
 
@@ -420,7 +425,7 @@ class ParallelGroupedLLaMAMLP(torch.nn.Module):
             self.scale_grad(self.w2),
         )
 
-        w1 = self.w1.view(self.experts_per_rank, -1, self.hidden_size)
+        w1 = w1.view(self.experts_per_rank, -1, self.hidden_size)
         w3 = w3.view(self.experts_per_rank, -1, self.hidden_size)
 
         w2 = w2.view(self.experts_per_rank, -1, self.hidden_size)
@@ -438,12 +443,17 @@ class ParallelGroupedLLaMAMLP(torch.nn.Module):
 
         llama_x_w3T = gg.ops.gmm(x, w3, grouped_gemm_batch_sizes, trans_b=True)
 
-        llama_act_x_w1T = self.activation_func(llama_x_w1T)
+        if self.use_situglu:
+            # w1 is the gate and w3 the up projection, as in Kimi K3's experts
+            llama_gated = situglu(
+                llama_x_w3T, llama_x_w1T, self.situ_beta, self.situ_linear_beta
+            )
+        else:
+            # self.activation_func(w1_out) * w3_out
+            llama_gated = self.activation_func(llama_x_w1T) * llama_x_w3T
 
-        # self.w2(self.activation_func(w1_out) * w3_out)
         llama_mlp_out = gg.ops.gmm(
-            llama_act_x_w1T
-            * llama_x_w3T,  # activation results gated (element-wise) with w3
+            llama_gated,  # activation results gated (element-wise) with w3
             w2,  # w2
             grouped_gemm_batch_sizes,  # batch_sizes
         )

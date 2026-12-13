@@ -38,6 +38,13 @@ def get_activation(neox_args):
         # nonlinearity.
         is_gated = True
         activation_func = quick_gelu
+    elif neox_args.activation == "situglu":
+        # Like gegelu, the full SiTU-GLU (the bounded up half) is applied by
+        # Gated_Activation and the gated MoE experts; this is only the gate's
+        # nonlinearity.
+        is_gated = True
+        situ_beta = neox_args.situ_beta
+        activation_func = lambda x: situ(x, situ_beta)
     elif neox_args.activation == "reglu":
         is_gated = True
         activation_func = F.relu
@@ -169,3 +176,33 @@ def gegelu(x, gate, limit: Optional[float] = None):
         gate = torch.where(torch.isinf(gate), gate, gate.clamp(max=limit))
         x = torch.where(torch.isinf(x), x, x.clamp(min=-limit, max=limit))
     return quick_gelu(gate) * (x + 1)
+
+
+@torch.jit.script
+def situ(x, beta: float):
+    """Sigmoid Tanh Unit (SiTU) from Kimi K3: beta * tanh(x / beta) * sigmoid(x).
+
+    SiLU with its linear factor soft-capped to (-beta, beta); the sigmoid sees
+    the uncapped input. Computed in at least fp32 and returned in the input's
+    dtype.
+    """
+    xf = x.to(torch.promote_types(x.dtype, torch.float32))
+    return (beta * torch.tanh(xf / beta) * torch.sigmoid(xf)).to(x.dtype)
+
+
+@torch.jit.script
+def situglu(x, gate, beta: float, linear_beta: Optional[float] = None):
+    """Kimi K3's SiTU-GLU: situ(gate, beta) * up(x).
+
+    up(x) is linear_beta * tanh(x / linear_beta) with ``linear_beta`` set, and x
+    otherwise. Kimi K3 uses beta=4 and linear_beta=25. As in its reference
+    (SituAndMul), half-precision inputs are computed in fp32 and the result is
+    cast back to the input's dtype. ``x`` and ``gate`` are the two halves of
+    the up-projection, already split by the caller.
+    """
+    compute_dtype = torch.promote_types(x.dtype, torch.float32)
+    g = gate.to(compute_dtype)
+    u = x.to(compute_dtype)
+    if linear_beta is not None:
+        u = linear_beta * torch.tanh(u / linear_beta)
+    return (beta * torch.tanh(g / beta) * torch.sigmoid(g) * u).to(x.dtype)

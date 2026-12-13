@@ -33,7 +33,7 @@ from .norms import get_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
-from megatron.model.activations import gegelu, get_activation
+from megatron.model.activations import gegelu, get_activation, situglu
 from megatron.model.utils import (
     exists,
     get_fusion_type,
@@ -299,6 +299,9 @@ class ParallelMLP(nn.Module):
                 and neox_args.use_flashattn_swiglu,
                 use_gegelu=neox_args.activation == "gegelu",
                 gegelu_limit=neox_args.gegelu_limit,
+                use_situglu=neox_args.activation == "situglu",
+                situ_beta=neox_args.situ_beta,
+                situ_linear_beta=neox_args.situ_linear_beta,
             )
             # auto scale so gated activations has equal parameters
             ffn_dim = int(ffn_dim * 2 / 3)
@@ -351,13 +354,23 @@ class ParallelMLP(nn.Module):
 
 class Gated_Activation(torch.nn.Module):
     def __init__(
-        self, activation_func, use_swiglu=False, use_gegelu=False, gegelu_limit=None
+        self,
+        activation_func,
+        use_swiglu=False,
+        use_gegelu=False,
+        gegelu_limit=None,
+        use_situglu=False,
+        situ_beta=None,
+        situ_linear_beta=None,
     ):
         super().__init__()
         self.activation_func = activation_func
         self.use_swiglu = use_swiglu
         self.use_gegelu = use_gegelu
         self.gegelu_limit = gegelu_limit
+        self.use_situglu = use_situglu
+        self.situ_beta = situ_beta
+        self.situ_linear_beta = situ_linear_beta
 
     def forward(self, x, bias=None):
         x, gate = x.chunk(2, dim=-1)
@@ -369,6 +382,9 @@ class Gated_Activation(torch.nn.Module):
             # Phi-3-small interleaves the halves in its up_proj (gate on even
             # rows, x on odd rows); converters must move them into this layout.
             return gegelu(x, gate, self.gegelu_limit)
+        if self.use_situglu:
+            # Kimi K3's gate_proj is the gate half and up_proj the x half.
+            return situglu(x, gate, self.situ_beta, self.situ_linear_beta)
         if not self.use_swiglu:
             intermediate_parallel = self.activation_func(gate)
             return intermediate_parallel * x

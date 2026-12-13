@@ -1994,6 +1994,23 @@ class NeoXArgs(*BASE_CLASSES):
                 "apply the activation without its gating and clamping."
             )
 
+        if self.activation == "situglu" and self.situ_beta is None:
+            raise ValueError(
+                "activation='situglu' requires situ_beta (Kimi K3 uses "
+                "situ_beta=4 and situ_linear_beta=25)."
+            )
+        for name in ("situ_beta", "situ_linear_beta"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if self.activation != "situglu":
+                raise ValueError(
+                    f"{name} is only used by activation='situglu', but "
+                    f"activation is {self.activation!r}."
+                )
+            if value <= 0:
+                raise ValueError(f"{name} must be positive, got {value}.")
+
         if self.use_bias_in_output_layer and not self.no_weight_tying:
             raise ValueError(
                 "use_bias_in_output_layer=True requires no_weight_tying=True: with "
