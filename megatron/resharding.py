@@ -164,6 +164,28 @@ def tp_slice(full, spec: dict, tp_size: int, tp_rank: int):
     return torch.cat([part.chunk(tp_size, dim)[tp_rank] for part in parts], dim)
 
 
+def tp_unslice(slices, spec: dict):
+    """The full tensor from every rank's slice, in rank order (inverse of
+    `tp_slice`)."""
+    import torch
+
+    dim = spec["partition_dim"]
+    if dim is None:
+        return slices[0]
+    tp_size = len(slices)
+    if spec["parts"] is None:
+        return torch.cat(list(slices), dim)
+    local_parts = [part // tp_size for part in spec["parts"]]
+    per_rank = [s.split(local_parts, dim) for s in slices]
+    return torch.cat(
+        [
+            torch.cat([parts[i] for parts in per_rank], dim)
+            for i in range(len(local_parts))
+        ],
+        dim,
+    )
+
+
 def merge_param_specs(spec_dicts) -> Dict[str, dict]:
     """Union of the specs saved by each pipeline stage / TP rank."""
     merged = {}
@@ -265,7 +287,7 @@ def padded_vocab_size(vocab_size: int, divisible_by: int, tp_size: int) -> int:
     return -(-vocab_size // multiple) * multiple
 
 
-def _num_stages(pipe_parallel_size: int) -> int:
+def num_stages(pipe_parallel_size: int) -> int:
     # pipe_parallel_size 0 runs the sequential model: one stage.
     return max(int(pipe_parallel_size), 1)
 
@@ -354,7 +376,7 @@ def check_target_layout(metadata: dict, tp: int, pipe_parallel_size: int) -> lis
         for reason in constraints["tp_must_be_one"]:
             errors.append(f"{reason}.")
 
-    stages, source_stages = _num_stages(pipe_parallel_size), _num_stages(source["pp"])
+    stages, source_stages = num_stages(pipe_parallel_size), num_stages(source["pp"])
     if stages != source_stages:
         for reason in constraints["one_stage_or_fixed"]:
             errors.append(
