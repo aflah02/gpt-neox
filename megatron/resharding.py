@@ -472,3 +472,82 @@ def get_resharding_metadata(neox_args, module) -> dict:
             f"layout: {type(e).__name__}: {e}"
         )
         return {"version": RESHARDING_VERSION, "error": f"{type(e).__name__}: {e}"}
+
+
+# ------------------------------------------------------------- loading checks
+
+# Optimizer group keys that may differ between the saving and loading runs:
+# the LR scheduler sets the learning rate, and DeepSpeed restores the step.
+_RUNTIME_GROUP_KEYS = {"params", "lr", "initial_lr", "step"}
+
+
+def check_loaded_layout(metadata: dict, tp: int, pipe_parallel_size: int) -> list:
+    """Reasons a resharded checkpoint doesn't fit this run's layout."""
+    layout = metadata["layout"]
+    naming = PIPE_NAMING if pipe_parallel_size >= 1 else SEQUENTIAL_NAMING
+    expected = (layout["tp"], metadata["naming"], num_stages(layout["pp"]))
+    found = (tp, naming, num_stages(pipe_parallel_size))
+    if expected == found:
+        return []
+    return [
+        f"The checkpoint was resharded for model_parallel_size {layout['tp']} and "
+        f"pipe_parallel_size {layout['pp']}, but this run uses model_parallel_size "
+        f"{tp} and pipe_parallel_size {pipe_parallel_size}. Reshard it again for "
+        "this layout (any data-parallel size works)."
+    ]
+
+
+def check_param_shapes(metadata: dict, local_shapes: Dict[str, tuple], tp: int) -> list:
+    """Reasons this rank's parameters (canonical name -> shape) don't match the
+    checkpoint cut for `tp` ranks. Catches parameters whose layout was
+    declared wrongly: they would otherwise load the wrong slice."""
+    errors = []
+    for name, shape in local_shapes.items():
+        spec = metadata["params"].get(name)
+        if spec is None:
+            errors.append(f"{name} is not in the checkpoint.")
+            continue
+        expected = list(spec["shape"])
+        if spec["partition_dim"] is not None:
+            expected[spec["partition_dim"]] //= tp
+        if list(shape) != expected:
+            errors.append(
+                f"{name} has shape {tuple(shape)}, but the checkpoint holds "
+                f"{tuple(expected)} per rank."
+            )
+    return errors
+
+
+def _differs(a, b) -> bool:
+    import torch
+
+    if torch.is_tensor(a) or torch.is_tensor(b):
+        return not (torch.is_tensor(a) and torch.is_tensor(b) and torch.equal(a, b))
+    return a != b
+
+
+def check_param_groups(saved_groups: list, live_groups: list) -> list:
+    """Reasons the optimizer's parameter groups don't match the saved ones.
+
+    DeepSpeed's universal loader pairs groups by position and copies the saved
+    group's settings (weight decay, ...) into the live one, so the two runs
+    need the same groups in the same order on every rank. With mup or
+    completep the groups depend on the layers a pipeline stage holds.
+    """
+    if len(saved_groups) != len(live_groups):
+        return [
+            f"The checkpoint has {len(saved_groups)} optimizer parameter groups, "
+            f"but this rank has {len(live_groups)}. (With mup or completep the "
+            "groups depend on the layers each pipeline stage holds.)"
+        ]
+    errors = []
+    for index, (saved, live) in enumerate(zip(saved_groups, live_groups)):
+        keys = (saved.keys() & live.keys()) - _RUNTIME_GROUP_KEYS
+        differ = sorted(k for k in keys if _differs(saved[k], live[k]))
+        if differ:
+            errors.append(
+                f"Optimizer parameter group {index} differs from the checkpoint's in "
+                + ", ".join(f"{k} ({saved[k]!r} vs {live[k]!r})" for k in differ)
+                + "."
+            )
+    return errors

@@ -22,7 +22,7 @@ import pytest
 import torch
 
 from megatron import mpu
-from megatron.checkpointing import save_ds_checkpoint
+from megatron.checkpointing import load_checkpoint, save_ds_checkpoint
 from megatron.model.gpt2_model import gpt2_attention_mask_func
 from megatron.model.transformer import (
     ParallelLinear,
@@ -36,6 +36,9 @@ from megatron.resharding import (
     SEQUENTIAL_NAMING,
     build_param_specs,
     canonical_param_name,
+    check_loaded_layout,
+    check_param_groups,
+    check_param_shapes,
     check_target_layout,
     merge_param_specs,
     model_constraints,
@@ -594,3 +597,119 @@ def test_saving_never_fails_on_a_model_it_cant_describe(tp2, saving_model):
     model.module = _mlp(args)  # Not named like the sequential model.
     save_ds_checkpoint(7, model, args)
     assert "not a sequential model parameter name" in saved[RESHARDING_KEY]["error"]
+
+
+# ---------------------------------------------------------------- loading checks
+
+
+def test_loaded_layout_must_match_the_run():
+    metadata = _metadata(tp=2, pp=2)
+    metadata["naming"] = PIPE_NAMING
+    assert check_loaded_layout(metadata, 2, 2) == []
+    (error,) = check_loaded_layout(metadata, 1, 2)
+    assert "resharded for model_parallel_size 2 and pipe_parallel_size 2" in error
+    assert check_loaded_layout(metadata, 2, 0)  # sequential names
+
+
+def test_one_stage_pipeline_layouts_differ_in_names_only():
+    metadata = _metadata(tp=2, pp=1)
+    metadata["naming"] = PIPE_NAMING
+    assert check_loaded_layout(metadata, 2, 1) == []
+    assert check_loaded_layout(metadata, 2, 0)
+
+
+def test_param_shapes_are_checked_per_rank():
+    metadata = _metadata()
+    shapes = {
+        "2.attention.query_key_value.weight": (16, 8),
+        "2.attention.dense.weight": (8, 8),
+        "2.input_layernorm.weight": (8,),
+    }
+    assert check_param_shapes(metadata, shapes, 2) == []
+    # A split parameter declared as replicated shows up as the wrong shape.
+    errors = check_param_shapes(
+        metadata, {**shapes, "2.input_layernorm.weight": (4,)}, 2
+    )
+    assert errors == [
+        "2.input_layernorm.weight has shape (4,), but the checkpoint holds (8,) per rank."
+    ]
+    assert check_param_shapes(metadata, {"9.new.weight": (1,)}, 2) == [
+        "9.new.weight is not in the checkpoint."
+    ]
+
+
+def test_param_groups_must_line_up():
+    saved = [
+        {"params": [0], "lr": 1.0, "weight_decay": 0.1, "name": "decay", "step": 5},
+        {"params": [1], "lr": 1.0, "weight_decay": 0.0, "name": "no_decay"},
+    ]
+    live = [
+        {"params": [7], "lr": 0.5, "weight_decay": 0.1, "name": "decay"},
+        {"params": [8], "lr": 0.5, "weight_decay": 0.0, "name": "no_decay"},
+    ]
+    assert check_param_groups(saved, live) == []
+    (error,) = check_param_groups(saved, live[:1])
+    assert "2 optimizer parameter groups, but this rank has 1" in error
+    swapped = [live[1], live[0]]
+    errors = check_param_groups(saved, swapped)
+    assert len(errors) == 2 and "weight_decay (0.1 vs 0.0)" in errors[0]
+
+
+def test_param_group_tensors_are_compared_by_value():
+    saved = [{"params": [], "betas": torch.tensor([0.9, 0.95])}]
+    assert (
+        check_param_groups(saved, [{"params": [], "betas": torch.tensor([0.9, 0.95])}])
+        == []
+    )
+    assert check_param_groups(saved, [{"params": [], "betas": (0.9, 0.95)}])
+
+
+@pytest.fixture
+def loading_model(monkeypatch):
+    """A stand-in DeepSpeed engine whose load returns `model.state`."""
+    model = SimpleNamespace(
+        zero_optimization_stage=lambda: 1,
+        bfloat16_enabled=lambda: True,
+        state={"iteration": 3},
+    )
+    model.load_checkpoint = lambda *args, **kwargs: ("ckpt", model.state)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
+    return model
+
+
+def test_a_universal_checkpoint_needs_the_load_universal_flag(tmp_path, loading_model):
+    (tmp_path / "latest_universal").write_text("global_step3")
+    args = _neox_args(load=str(tmp_path))
+    with pytest.raises(ValueError, match="load_universal"):
+        load_checkpoint(args, loading_model, None, None)
+
+
+@pytest.mark.parametrize(
+    "overrides, stage, bf16, message",
+    [
+        (dict(finetune=True), 1, True, "fine-tune from that checkpoint"),
+        (dict(no_load_optim=True), 1, True, "no_load_optim don't apply"),
+        ({}, 0, False, "ZeRO stage 0 without bf16"),
+        ({}, 3, True, "ZeRO stage 3."),
+    ],
+)
+def test_universal_loading_needs_an_optimizer_with_fp32_copies(
+    tmp_path, loading_model, overrides, stage, bf16, message
+):
+    args = _neox_args(
+        load=str(tmp_path), checkpoint={"load_universal": True}, **overrides
+    )
+    loading_model.zero_optimization_stage = lambda: stage
+    loading_model.bfloat16_enabled = lambda: bf16
+    with pytest.raises(ValueError, match=message):
+        load_checkpoint(args, loading_model, None, None)
+
+
+def test_resharded_checkpoints_start_fresh_rng_states(tmp_path, loading_model):
+    loading_model.state[RESHARDING_KEY] = {"rng_dropped": True}
+    args = _neox_args(load=str(tmp_path))
+    assert load_checkpoint(args, loading_model, None, None, iteration=3) == 3
+    del loading_model.state[RESHARDING_KEY]
+    with pytest.raises(RuntimeError, match="no RNG state"):
+        load_checkpoint(args, loading_model, None, None, iteration=3)

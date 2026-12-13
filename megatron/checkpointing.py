@@ -44,7 +44,16 @@ from glob import glob
 from megatron import mpu
 from megatron import print_rank_0
 from megatron.model.norms import get_norm
-from megatron.resharding import RESHARDING_KEY, get_resharding_metadata
+from megatron.resharding import (
+    PIPE_NAMING,
+    RESHARDING_KEY,
+    SEQUENTIAL_NAMING,
+    canonical_param_name,
+    check_loaded_layout,
+    check_param_groups,
+    check_param_shapes,
+    get_resharding_metadata,
+)
 from megatron.utils import natural_sort
 from megatron.text_generation_utils import get_batch, forward_model
 from pathlib import Path
@@ -427,6 +436,90 @@ def save_checkpoint(neox_args, iteration, model, optimizer, lr_scheduler):
     torch.distributed.barrier()
 
 
+def is_universal_load(neox_args) -> bool:
+    """Whether the run loads a DeepSpeed universal checkpoint, such as one from
+    tools/ckpts/reshard_checkpoint.py."""
+    return bool((neox_args.checkpoint or {}).get("load_universal", False))
+
+
+def _read_latest(load_dir, name):
+    path = os.path.join(load_dir, name)
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        return f.read().strip()
+
+
+def _raise_if_any(errors, heading):
+    if errors:
+        raise ValueError(heading + "\n- " + "\n- ".join(errors))
+
+
+def check_universal_checkpoint(neox_args, model, tag):
+    """Check, before DeepSpeed loads it, that a resharded checkpoint fits this
+    run. DeepSpeed's universal loader would otherwise slice parameters or pair
+    optimizer groups wrongly without complaint."""
+    if neox_args.finetune or neox_args.no_load_optim:
+        raise ValueError(
+            "Universal checkpoints restore the optimizer state, so finetune and "
+            "no_load_optim don't apply. Resume the resharded checkpoint once and "
+            "save it, then fine-tune from that checkpoint."
+        )
+    stage = model.zero_optimization_stage()
+    if stage > 2 or (stage == 0 and not model.bfloat16_enabled()):
+        raise ValueError(
+            "Universal checkpoints load into the ZeRO stage 1 or 2 optimizer, or "
+            f"into bf16 training; this run uses ZeRO stage {stage}"
+            + ("." if model.bfloat16_enabled() else " without bf16.")
+        )
+    tag = tag or _read_latest(neox_args.load, "latest_universal")
+    checkpoint_dir = os.path.join(neox_args.load, str(tag))
+    states_path = os.path.join(checkpoint_dir, "mp_rank_00_model_states.pt")
+    if tag is None or not os.path.isfile(states_path):
+        raise ValueError(
+            f"Found no universal checkpoint in {neox_args.load} (tag {tag})."
+        )
+    metadata = torch.load(states_path, map_location="cpu", weights_only=False).get(
+        RESHARDING_KEY
+    )
+    if not metadata or "resharded_from" not in metadata:
+        print_rank_0(
+            f" > WARNING: {checkpoint_dir} wasn't written by "
+            "tools/ckpts/reshard_checkpoint.py, so its fit to this run isn't checked."
+        )
+        return
+    tp = mpu.get_model_parallel_world_size()
+    _raise_if_any(
+        check_loaded_layout(metadata, tp, neox_args.pipe_parallel_size),
+        f"Can't load {checkpoint_dir}:",
+    )
+    naming = PIPE_NAMING if neox_args.is_pipe_parallel else SEQUENTIAL_NAMING
+    tied_index = None if neox_args.no_weight_tying else 0
+    local_shapes = {
+        canonical_param_name(name, naming, tied_index): tuple(param.shape)
+        for name, param in model.module.named_parameters()
+    }
+    _raise_if_any(
+        check_param_shapes(metadata, local_shapes, tp),
+        f"The parameters of this run don't match {checkpoint_dir}:",
+    )
+    saved_groups = torch.load(
+        os.path.join(checkpoint_dir, "zero", "optimizer_state.pt"),
+        map_location="cpu",
+        weights_only=False,
+    )["param_groups"]
+    _raise_if_any(
+        check_param_groups(saved_groups, model.optimizer.param_groups),
+        f"The optimizer of this run doesn't match {checkpoint_dir}:",
+    )
+    if metadata["train_batch_size"] != neox_args.train_batch_size:
+        print_rank_0(
+            f" > WARNING: train_batch_size changed from {metadata['train_batch_size']} "
+            f"to {neox_args.train_batch_size}, so the run won't continue at the same "
+            "point of the data."
+        )
+
+
 def load_checkpoint(
     neox_args, model, optimizer, lr_scheduler, inference=False, iteration=None
 ):
@@ -441,6 +534,19 @@ def load_checkpoint(
             tag = get_checkpoint_tag(iteration)
         else:
             tag = None
+        if is_universal_load(neox_args):
+            check_universal_checkpoint(neox_args, model, tag)
+        elif (
+            tag is None
+            and neox_args.load is not None
+            and _read_latest(neox_args.load, "latest") is None
+            and _read_latest(neox_args.load, "latest_universal") is not None
+        ):
+            # Otherwise DeepSpeed finds no checkpoint and training starts over.
+            raise ValueError(
+                f"{neox_args.load} holds a resharded (universal) checkpoint. Add "
+                '"checkpoint": {"load_universal": true} to the config to load it.'
+            )
         checkpoint_name, state_dict = model.load_checkpoint(
             neox_args.load,
             load_optimizer_states=load_optim_and_scheduler,
@@ -522,7 +628,14 @@ def load_checkpoint(
                 )
 
     # rng states.
-    if not neox_args.finetune and not neox_args.no_load_rng:
+    resharding = state_dict.get(RESHARDING_KEY) or {}
+    if resharding.get("rng_dropped") and not neox_args.no_load_rng:
+        # RNG states belong to one (TP, PP) rank; the resharded run has new ones.
+        print_rank_0(
+            " > the checkpoint was resharded to new tensor/pipeline-parallel ranks, "
+            "so the RNG states start fresh"
+        )
+    elif not neox_args.finetune and not neox_args.no_load_rng:
         try:
             random.setstate(state_dict["random_rng_state"])
             np.random.set_state(state_dict["np_rng_state"])
