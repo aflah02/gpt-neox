@@ -526,6 +526,20 @@ def _differs(a, b) -> bool:
     return a != b
 
 
+def same_saved_param_groups(first: list, second: list) -> bool:
+    """Compare all saved group settings, including the scheduled LR and step.
+
+    The flattened parameter IDs are local to each optimizer partition.
+    """
+    if len(first) != len(second):
+        return False
+    for a, b in zip(first, second):
+        keys = a.keys() - {"params"}
+        if keys != b.keys() - {"params"} or any(_differs(a[k], b[k]) for k in keys):
+            return False
+    return True
+
+
 def check_param_groups(saved_groups: list, live_groups: list) -> list:
     """Reasons the optimizer's parameter groups don't match the saved ones.
 

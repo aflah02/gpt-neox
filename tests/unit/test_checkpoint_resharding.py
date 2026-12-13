@@ -26,8 +26,10 @@ up to rounding.
 import multiprocessing
 import os
 import socket
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -150,6 +152,10 @@ def _train_and_save(rank, world, port, layout, overrides, save, load, steps):
     config.update(overrides)
     args = NeoXArgs.from_dict(config)
     args.build_tokenizer()
+    # CompleteP builds its own Adam parameter groups. Use the CPU Adam kernel
+    # in place of fused Adam, retaining the production group builder and loader.
+    if args.optimizer_type.lower() == "adam":
+        sys.modules["apex.optimizers"] = SimpleNamespace(FusedAdam=torch.optim.Adam)
     model, optimizer, lr_scheduler, _ = setup_model_and_optimizer(
         neox_args=args, use_cache=False
     )
@@ -309,6 +315,51 @@ def test_resharded_checkpoints_resume_exactly(tmp_path, case):
             torch.testing.assert_close(
                 at_target[name][key], at_source[name][key], rtol=1e-2, atol=2e-3
             )
+
+
+def test_completep_resumes_with_each_pipeline_stages_optimizer_groups(tmp_path):
+    layout = (1, 2, 1)
+    options = dict(
+        parameterization="completep",
+        mup_base_hidden_size=16,
+        mup_base_num_layers=1,
+        data_types={"grad_accum_dtype": "fp32"},
+        optimizer={"type": "adam", "params": {"lr": 0.01}},
+        deepspeed_extra_args={"zero_allow_untested_optimizer": True},
+    )
+    tag = "global_step1"
+    native = tmp_path / "native"
+    _run(layout, options, save=str(native), steps=1)
+    target = tmp_path / "converted" / tag
+    _reshard(native / tag, target, layout)
+    # Relative links must survive moving the checkpoint to the training host.
+    root = tmp_path / "moved"
+    target.parent.rename(root)
+    resumed = tmp_path / "resumed"
+    result = _run(
+        layout,
+        dict(options, checkpoint={"load_universal": True}),
+        save=str(resumed),
+        load=str(root),
+        steps=1,
+    )
+    assert result == [(1, []), (1, [])]
+
+    def groups(path):
+        state = torch.load(path, weights_only=False)["optimizer_state_dict"]
+        return state["base_optimizer_state"]["param_groups"]
+
+    counts = []
+    for shard in sorted((native / tag).glob("*optim_states.pt")):
+        original = groups(shard)
+        assert groups(resumed / tag / shard.name) == original
+        counts.append(len(original))
+    assert counts == [3, 4]
+    with pytest.raises(
+        ValueError, match="optimizer groups differ between pipeline stages"
+    ):
+        _reshard(native / tag, tmp_path / "different" / tag, (1, 0, 1))
+    assert not (tmp_path / "different" / "latest_universal").exists()
 
 
 def test_data_parallel_only_changes_keep_the_rng_states(tmp_path):

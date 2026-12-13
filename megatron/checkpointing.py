@@ -456,9 +456,7 @@ def _raise_if_any(errors, heading):
 
 
 def check_universal_checkpoint(neox_args, model, tag):
-    """Check, before DeepSpeed loads it, that a resharded checkpoint fits this
-    run. DeepSpeed's universal loader would otherwise slice parameters or pair
-    optimizer groups wrongly without complaint."""
+    """Check the layout and return the DeepSpeed tag for this pipeline stage."""
     if neox_args.finetune or neox_args.no_load_optim:
         raise ValueError(
             "Universal checkpoints restore the optimizer state, so finetune and "
@@ -487,7 +485,7 @@ def check_universal_checkpoint(neox_args, model, tag):
             f" > WARNING: {checkpoint_dir} wasn't written by "
             "tools/ckpts/reshard_checkpoint.py, so its fit to this run isn't checked."
         )
-        return
+        return tag
     tp = mpu.get_model_parallel_world_size()
     _raise_if_any(
         check_loaded_layout(metadata, tp, neox_args.pipe_parallel_size),
@@ -503,6 +501,12 @@ def check_universal_checkpoint(neox_args, model, tag):
         check_param_shapes(metadata, local_shapes, tp),
         f"The parameters of this run don't match {checkpoint_dir}:",
     )
+    stage_dirs = metadata.get("optimizer_stage_dirs", {})
+    if stage_dirs:
+        directory = stage_dirs.get(mpu.get_pipe_parallel_rank())
+        if directory is not None:
+            tag = os.path.join(tag, directory)
+            checkpoint_dir = os.path.join(neox_args.load, tag)
     saved_groups = torch.load(
         os.path.join(checkpoint_dir, "zero", "optimizer_state.pt"),
         map_location="cpu",
@@ -518,6 +522,7 @@ def check_universal_checkpoint(neox_args, model, tag):
             f"to {neox_args.train_batch_size}, so the run won't continue at the same "
             "point of the data."
         )
+    return tag
 
 
 def load_checkpoint(
@@ -535,7 +540,7 @@ def load_checkpoint(
         else:
             tag = None
         if is_universal_load(neox_args):
-            check_universal_checkpoint(neox_args, model, tag)
+            tag = check_universal_checkpoint(neox_args, model, tag)
         elif (
             tag is None
             and neox_args.load is not None

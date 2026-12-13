@@ -44,6 +44,7 @@ from megatron.resharding import (
     model_constraints,
     padded_vocab_size,
     run_param_name,
+    same_saved_param_groups,
     tp_slice,
     universal_checkpoint_info,
     validate_target_layout,
@@ -636,6 +637,15 @@ def test_param_shapes_are_checked_per_rank():
     assert check_param_shapes(metadata, {"9.new.weight": (1,)}, 2) == [
         "9.new.weight is not in the checkpoint."
     ]
+
+
+def test_stages_share_optimizer_state_only_when_saved_settings_match():
+    base = [dict(params=[0], lr=0.01, eps=1e-8, betas=torch.tensor([0.9, 0.95]))]
+    other = dict(base[0], params=[7], betas=base[0]["betas"].clone())
+    assert same_saved_param_groups(base, [other])
+    for changes in ({"lr": 0.02}, {"eps": 1e-6}, {"step": 2}):
+        assert not same_saved_param_groups(base, [{**other, **changes}])
+    assert not same_saved_param_groups(base, [other, other])
 
 
 def test_param_groups_must_line_up():

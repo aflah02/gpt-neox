@@ -48,6 +48,8 @@ Requirements and limits:
 - Keep `train_batch_size` the same to continue at the same point of the data.
 - Some models can't change every size, and the script says why: TP for gMLP/aMLP and for across-heads Q/K/V norms without `*_across_tp` (they compute something different at another TP size); TP 1 for RWKV; the number of pipeline stages with `pos_emb: rpe`. Frozen parameters aren't supported, and with mup or completep the optimizer groups depend on each stage's layers, so the pipeline layout can't change.
 
+- When pipeline stages have different optimizer groups, conversion keeps each stage's settings. Copy the whole converted step directory when moving it, including the relative links under `pp_stage_*/`. To recover a checkpoint converted with only stage 0's groups, convert the original native checkpoint again.
+
 `tests/unit/test_checkpoint_resharding.py` reshards real checkpoints between layouts on the CPU and checks that every fp32 weight and Adam moment comes back exactly. Transformer Engine, Mamba and MoE layers declare their layouts but haven't been tested yet, since they need GPUs.
 
 ## HuggingFace Scripts

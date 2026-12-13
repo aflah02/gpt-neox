@@ -35,6 +35,7 @@ import copy
 import glob
 import os
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -48,6 +49,7 @@ from megatron.resharding import (
     merge_param_specs,
     padded_vocab_size,
     run_param_name,
+    same_saved_param_groups,
     universal_checkpoint_info,
     validate_target_layout,
 )
@@ -203,7 +205,38 @@ def _zero_stage(checkpoint_dir):
     return ds_to_universal._get_zero_stage(optim_files)
 
 
-def _convert_to_universal(checkpoint_dir, output_dir, metadata, shapes, num_workers):
+def _optimizer_states_by_stage(source, target_stages):
+    """Keep the optimizer settings for each source pipeline stage."""
+    from deepspeed.checkpoint import constants as ds
+
+    sharded = {
+        ds.BASE_OPTIMIZER_STATE,
+        ds.PARAM_SLICE_MAPPINGS,
+        ds.SINGLE_PARTITION_OF_FP32_GROUPS,
+    }
+    states = {}
+    for stage in range(source.pp_degree):
+        shard = source.get_zero_checkpoint_state(stage, 0, 0)[ds.OPTIMIZER_STATE_DICT]
+        state = {key: value for key, value in shard.items() if key not in sharded}
+        state[ds.PARAM_GROUPS] = shard[ds.BASE_OPTIMIZER_STATE][ds.PARAM_GROUPS]
+        del shard
+        if stage:
+            if same_saved_param_groups(
+                states[0][ds.PARAM_GROUPS], state[ds.PARAM_GROUPS]
+            ):
+                continue
+            if target_stages != source.pp_degree:
+                raise ReshardingError(
+                    "The optimizer groups differ between pipeline stages. Keep the "
+                    f"original {source.pp_degree} pipeline stages when resharding."
+                )
+        states[stage] = state
+    return states
+
+
+def _convert_to_universal(
+    checkpoint_dir, output_dir, metadata, shapes, num_workers, target_stages
+):
     from deepspeed.checkpoint import ds_to_universal
 
     stage = _zero_stage(checkpoint_dir)
@@ -230,9 +263,14 @@ def _convert_to_universal(checkpoint_dir, output_dir, metadata, shapes, num_work
     )
     temp_dir = os.path.join(output_dir, "tmp")
     try:
+        states = _optimizer_states_by_stage(source, target_stages)
         ds_to_universal._extract_zero_shard_files(args, source, temp_dir)
         ds_to_universal._merge_tp_slice_files(args, source, shapes, temp_dir)
-        ds_to_universal._save_optimizer_state(args, source)
+        stage_dirs = {stage: f"pp_stage_{stage}" for stage in states if stage}
+        for stage, state in states.items():
+            zero_dir = Path(output_dir) / stage_dirs.get(stage, "") / "zero"
+            zero_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(state, zero_dir / "optimizer_state.pt")
     except KeyError as e:
         raise ReshardingError(
             f"Couldn't find {e} in the optimizer state. Universal checkpoints hold "
@@ -240,6 +278,7 @@ def _convert_to_universal(checkpoint_dir, output_dir, metadata, shapes, num_work
         ) from e
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+    return stage_dirs
 
 
 def _target_metadata(metadata, tp, pipe_parallel_size, dp, divisor):
@@ -348,7 +387,16 @@ def reshard_checkpoint(
 
     os.makedirs(output_dir, exist_ok=True)
     log(f"Gathering every parameter from {checkpoint_dir} ...")
-    _convert_to_universal(checkpoint_dir, output_dir, metadata, shapes, num_workers)
+    stage_dirs = _convert_to_universal(
+        checkpoint_dir,
+        output_dir,
+        metadata,
+        shapes,
+        num_workers,
+        num_stages(pipe_parallel_size),
+    )
+    if stage_dirs:
+        target["optimizer_stage_dirs"] = stage_dirs
 
     zero_dir = os.path.join(output_dir, "zero")
     for canonical, spec in metadata["params"].items():
@@ -370,6 +418,19 @@ def reshard_checkpoint(
             )
 
     _write_model_states(checkpoint_dir, output_dir, target)
+    # DeepSpeed reads <tag>/zero/optimizer_state.pt. Give stages with distinct
+    # settings their own tag, sharing the tensors and rank files by relative
+    # links so the checkpoint can be moved as a unit.
+    root_dir = Path(output_dir)
+    for directory in stage_dirs.values():
+        stage_dir = root_dir / directory
+        for path in root_dir.glob(MODEL_STATES_GLOB):
+            (stage_dir / path.name).symlink_to(Path("..") / path.name)
+        for path in (root_dir / "zero").iterdir():
+            if path.is_dir():
+                (stage_dir / "zero" / path.name).symlink_to(
+                    Path("../..") / "zero" / path.name
+                )
     # Configs saved with the checkpoint, for reference.
     configs = os.path.join(checkpoint_dir, "configs")
     if os.path.isdir(configs):
