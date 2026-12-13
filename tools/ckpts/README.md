@@ -21,6 +21,36 @@ options:
   --diff, -d            In compare mode, only print diffs
 ```
 
+### `reshard_checkpoint.py`
+Reshards a checkpoint to another tensor-, pipeline- and data-parallel layout, optimizer state included, so training continues where it stopped. Any sizes can change at once (e.g. TP 2 -> 1, PP 4 -> 2 and DP 32 -> 16). Runs on the CPU.
+
+```
+python tools/ckpts/reshard_checkpoint.py \
+    --input_dir checkpoints/global_step10000 \
+    --output_dir checkpoints_tp1_pp2/global_step10000 \
+    --model_parallel_size 1 --pipe_parallel_size 2
+```
+
+It writes a DeepSpeed universal checkpoint: every parameter as one full tensor, with its fp32 copy and Adam state, plus a `latest_universal` file next to the output folder. To resume from it, change the config to:
+
+- the new `model_parallel_size` and `pipe_parallel_size`, and any number of GPUs
+- `load` set to the folder that holds `latest_universal` (`checkpoints_tp1_pp2` above)
+- `"checkpoint": {"load_universal": true}`
+- the `make_vocab_size_divisible_by` the script prints, if it prints one. By default the script keeps the padded vocabulary size, because the padding rows are part of the softmax.
+
+Before loading, NeoX checks that the checkpoint fits the run (layout, parameter shapes, optimizer groups). Checkpoints the resumed run saves are normal ones, so remove `load_universal` once it has saved.
+
+Requirements and limits:
+- The checkpoint must come from a NeoX version that saves resharding metadata (`neox_resharding` in `mp_rank_*_model_states.pt`). Resume an older checkpoint once at its own layout and save it.
+- The weights are rebuilt from the optimizer's fp32 copies: the checkpoint needs ZeRO stage 1 or 2, or bf16, saved without `no_save_optim`, and Adam-style optimizer state. ZeRO stage 3 isn't supported.
+- The optimizer state always loads, so `finetune` and `no_load_optim` don't apply. To fine-tune at a new layout, resume the resharded checkpoint once, save, and fine-tune from that.
+- When the TP or PP ranks change, the RNG states start fresh.
+- Keep `train_batch_size` the same to continue at the same point of the data.
+- Some models can't change every size, and the script says why: TP for gMLP/aMLP and for across-heads Q/K/V norms without `*_across_tp` (they compute something different at another TP size); TP 1 for RWKV; the number of pipeline stages with `pos_emb: rpe`. Frozen parameters aren't supported, and with mup or completep the optimizer groups depend on each stage's layers, so the pipeline layout can't change.
+- After a universal load, DeepSpeed's `safe_get_full_fp32_param` returns wrong values (DeepSpeed's `map_to_flat_opt_states` repoints its fp32 view). Training reads the optimizer's own buffers and is unaffected.
+
+`tests/unit/test_checkpoint_resharding.py` reshards real checkpoints between layouts on the CPU and checks that every fp32 weight and Adam moment comes back exactly. Transformer Engine, Mamba and MoE layers declare their layouts but haven't been tested yet, since they need GPUs.
+
 ## HuggingFace Scripts
 
 ### `convert_hf_to_sequential.py`
