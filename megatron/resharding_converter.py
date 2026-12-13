@@ -68,10 +68,13 @@ class ReshardingError(ValueError):
 
 
 def _model_states_files(checkpoint_dir):
-    files = sorted(glob.glob(os.path.join(checkpoint_dir, MODEL_STATES_GLOB)))
+    """mp_rank_*_model_states.pt files in rank order (mp_rank_100 after
+    mp_rank_99, which a string sort gets wrong)."""
+    files = glob.glob(os.path.join(checkpoint_dir, MODEL_STATES_GLOB))
     if not files:
         raise ReshardingError(f"No {MODEL_STATES_GLOB} files in {checkpoint_dir}.")
-    return files
+    rank = lambda path: int(os.path.basename(path).split("_")[2])
+    return sorted(files, key=rank)
 
 
 def _load(path):

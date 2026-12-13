@@ -199,3 +199,17 @@ def test_command_line():
     )
     assert (args.model_parallel_size, args.pipe_parallel_size) == (2, 0)
     assert args.data_parallel_size is None and args.make_vocab_size_divisible_by is None
+
+
+def test_model_states_files_come_in_rank_order(tmp_path):
+    from megatron.resharding_converter import _model_states_files
+
+    for rank in (100, 2, 11, 0):
+        (tmp_path / f"mp_rank_{rank:02d}_model_states.pt").write_text("")
+    names = [p.rsplit("/", 1)[1] for p in _model_states_files(str(tmp_path))]
+    assert names == [
+        "mp_rank_00_model_states.pt",
+        "mp_rank_02_model_states.pt",
+        "mp_rank_11_model_states.pt",
+        "mp_rank_100_model_states.pt",
+    ]
