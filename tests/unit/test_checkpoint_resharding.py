@@ -16,10 +16,11 @@
 
 Each case trains a tiny model with a real DeepSpeed engine (bf16, ZeRO 1, on
 gloo) at one (TP, PP, DP) layout and saves it, reshards the checkpoint with
-tools/ckpts/reshard_checkpoint.py, resumes at another layout (several sizes
-change at once) and saves again. Converting both saves to the same layout must
-give back every fp32 weight and Adam moment bit for bit. One more training step
-at each layout must then agree up to rounding.
+tools/ckpts/reshard_checkpoint.py, and resumes at another layout (several sizes
+change at once). Every rank must hold its slice of every fp32 weight and Adam
+moment exactly, read back through DeepSpeed's own API, and so must a checkpoint
+the resumed run saves. One more training step at each layout must then agree
+up to rounding.
 """
 
 import multiprocessing
@@ -37,10 +38,45 @@ GLOBAL_BATCH = 4
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
+def _loaded_state_mismatches(model, load, tp_rank):
+    """(parameter, state) pairs where what DeepSpeed holds on this rank differs
+    from this rank's slice of the universal checkpoint in `load`."""
+    from deepspeed.checkpoint.constants import PARAM
+    from deepspeed.utils import safe_get_full_fp32_param, safe_get_full_optimizer_state
+
+    from megatron.resharding import RESHARDING_KEY, canonical_param_name, tp_slice
+
+    with open(os.path.join(load, "latest_universal")) as f:
+        checkpoint_dir = os.path.join(load, f.read().strip())
+    metadata = torch.load(
+        os.path.join(checkpoint_dir, "mp_rank_00_model_states.pt"), weights_only=False
+    )[RESHARDING_KEY]
+    tp = metadata["layout"]["tp"]
+    mismatches = []
+    for name, param in model.module.named_parameters():
+        canonical = canonical_param_name(
+            name, metadata["naming"], metadata["tied_embedding_index"]
+        )
+        held = {
+            "fp32": safe_get_full_fp32_param(param),
+            "exp_avg": safe_get_full_optimizer_state(param, "exp_avg"),
+            "exp_avg_sq": safe_get_full_optimizer_state(param, "exp_avg_sq"),
+        }
+        for key, value in held.items():
+            path = os.path.join(checkpoint_dir, "zero", name, f"{key}.pt")
+            full = torch.load(path, weights_only=False)[PARAM]
+            if not torch.equal(
+                value, tp_slice(full, metadata["params"][canonical], tp, tp_rank)
+            ):
+                mismatches.append((name, key))
+    return mismatches
+
+
 def _train_and_save(rank, world, port, layout, overrides, save, load, steps):
     """One rank of a run at `layout` = (TP, pipe_parallel_size, DP): set up
     (loading `load` if given), save straight away when resuming, then train
-    `steps` steps, saving after each."""
+    `steps` steps, saving after each. Returns the iteration it started at and,
+    when resuming, the loaded state that doesn't match the checkpoint."""
     os.chdir(REPO)
     os.environ.update(
         CUDA_VISIBLE_DEVICES="",
@@ -117,7 +153,11 @@ def _train_and_save(rank, world, port, layout, overrides, save, load, steps):
     model, optimizer, lr_scheduler, _ = setup_model_and_optimizer(
         neox_args=args, use_cache=False
     )
+    mismatches = None
     if load is not None:
+        mismatches = _loaded_state_mismatches(
+            model, load, mpu.get_model_parallel_rank()
+        )
         save_checkpoint(args, args.iteration, model, optimizer, lr_scheduler)
 
     dp_rank = mpu.get_data_parallel_rank()
@@ -141,7 +181,7 @@ def _train_and_save(rank, world, port, layout, overrides, save, load, steps):
             model.backward(loss)
             model.step()
         save_checkpoint(args, args.iteration + step + 1, model, optimizer, lr_scheduler)
-    return args.iteration
+    return args.iteration, mismatches
 
 
 def _run(layout, overrides, save, load=None, steps=0):
@@ -234,16 +274,17 @@ def test_resharded_checkpoints_resume_exactly(tmp_path, case):
         checkpoint={"load_universal": True},
         make_vocab_size_divisible_by=target["vocab"]["divisible_by"],
     )
-    iterations = _run(
+    results = _run(
         target_layout,
         target_overrides,
         save=str(tmp_path / "b"),
         load=str(tmp_path / "resharded"),
         steps=1,
     )
-    assert set(iterations) == {2}
+    # Every rank holds exactly its slice of what was resharded...
+    assert results == [(2, [])] * len(results)
 
-    # What the resumed run holds is exactly what was resharded.
+    # ...and saves it back unchanged.
     _reshard(tmp_path / "b" / "global_step2", tmp_path / "b2", target_layout)
     resharded = _universal_state(tmp_path / "resharded" / "global_step2")
     reloaded = _universal_state(tmp_path / "b2")
@@ -279,12 +320,13 @@ def test_data_parallel_only_changes_keep_the_rng_states(tmp_path):
         (2, 0, 2),
     )
     assert not target["rng_dropped"]
-    _run(
+    results = _run(
         (2, 0, 2),
         {"checkpoint": {"load_universal": True}},
         save=str(tmp_path / "b"),
         load=str(tmp_path / "resharded"),
     )
+    assert results == [(1, [])] * 4
     _reshard(tmp_path / "b" / "global_step1", tmp_path / "b2", (2, 0, 2))
     resharded = _universal_state(tmp_path / "resharded" / "global_step1")
     reloaded = _universal_state(tmp_path / "b2")
