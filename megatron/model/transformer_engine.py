@@ -23,6 +23,7 @@ from megatron.model.transformer import Gated_Activation
 from megatron.model.activations import get_activation
 from megatron.model.norms import get_norm
 from megatron.mpu.initialize import get_model_parallel_rank
+from megatron.mpu.tp_layout import set_tp_layout, split_in_halves
 from megatron.mpu.initialize import get_model_parallel_world_size
 from megatron.mpu.initialize import get_tensor_model_parallel_group
 from megatron.mpu.mappings import copy_to_model_parallel_region
@@ -241,6 +242,21 @@ class TELayerNormMLP(te.pytorch.LayerNormMLP):
             micro_batch_size=self.micro_batch_size,
         )
 
+        # Layouts for checkpoint resharding, declared at every TP size (TE only
+        # tags split tensors when it runs tensor-parallel). With a gated
+        # activation each rank's fc1 holds [its value half | its gate half].
+        fc1_weight = getattr(self, "fc1_weight", None)
+        if fc1_weight is not None:
+            fc1_parts = (
+                split_in_halves(fc1_weight.shape[0] * self.world_size)
+                if te_activation in ("geglu", "reglu", "swiglu")
+                else None
+            )
+            for param in (fc1_weight, getattr(self, "fc1_bias", None)):
+                if isinstance(param, torch.nn.Parameter):
+                    set_tp_layout(param, partition_dim=0, parts=fc1_parts)
+        set_tp_layout(getattr(self, "fc2_weight", None), partition_dim=1)
+
 
 class TEColumnParallelLinear(te.pytorch.Linear):
     """
@@ -314,6 +330,10 @@ class TEColumnParallelLinear(te.pytorch.Linear):
             return_bias=self.skip_bias_add and self.use_bias,
             params_dtype=self.params_dtype,
         )
+        # Layouts for checkpoint resharding, declared at every TP size.
+        set_tp_layout(self.weight, partition_dim=0)
+        if self.use_bias:
+            set_tp_layout(self.bias, partition_dim=0)
 
     # Copied from Mup
     def forward(self, inp, **kwargs):
@@ -393,6 +413,8 @@ class TERowParallelLinear(te.pytorch.Linear):
             return_bias=self.skip_bias_add and self.use_bias,
             params_dtype=self.params_dtype,
         )
+        # Layout for checkpoint resharding, declared at every TP size.
+        set_tp_layout(self.weight, partition_dim=1)
 
     # Copied from Mup
     def forward(self, inp, **kwargs):
@@ -494,6 +516,14 @@ class TEMultiheadAttention(te.pytorch.MultiheadAttention):
             qkv_format="sbhd",
             fuse_qkv_params=True,
         )
+        # Layouts for checkpoint resharding, declared at every TP size. TE
+        # interleaves the fused QKV weight per head (per KV group with GQA), so
+        # the plain split along dim 0 is right.
+        for name, param in self.named_parameters():
+            if name.startswith("qkv."):
+                set_tp_layout(param, partition_dim=0)
+            elif name == "proj.weight":
+                set_tp_layout(param, partition_dim=1)
 
         self.rope_emb = None
         if neox_args.pos_emb == "rotary":

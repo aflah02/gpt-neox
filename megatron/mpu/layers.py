@@ -38,6 +38,7 @@ from .mappings import gather_from_sequence_parallel_region
 from .random import get_cuda_rng_tracker
 from .utils import divide
 from .utils import VocabUtility
+from .tp_layout import set_tp_layout
 
 
 def _initialize_affine_weight_gpu(weight, init_method, partition_dim, stride=1):
@@ -162,6 +163,8 @@ class VocabParallelEmbedding(torch.nn.Module):
             _initialize_affine_weight_gpu(
                 self.weight, init_method, partition_dim=0, stride=1
             )
+        # Rows past the tokenizer's vocabulary are padding, sized by the TP size.
+        set_tp_layout(self.weight, partition_dim=0, vocab=True)
 
     def forward(self, input_):
         if self.model_parallel_size > 1:

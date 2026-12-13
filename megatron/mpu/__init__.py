@@ -46,6 +46,11 @@ from .layers import RowParallelLinear
 from .layers import VocabParallelEmbedding
 from .layers import ParallelRelativePositionBias
 
+from .tp_layout import TPLayout
+from .tp_layout import get_tp_layout
+from .tp_layout import set_tp_layout
+from .tp_layout import split_in_halves
+
 from .mappings import copy_to_model_parallel_region
 from .mappings import copy_to_expert_model_parallel_region
 from .mappings import gather_from_model_parallel_region

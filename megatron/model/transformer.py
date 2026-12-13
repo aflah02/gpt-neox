@@ -116,6 +116,13 @@ def _configure_attn_norm_tp_grads(norms, norm_layout, norm_type, across_tp, worl
     for parameter in parameters:
         # Handled per mode below, so opt out of the generic sequence-parallel hook.
         parameter.skip_sequence_parallel_grad_sync = True
+        # Layout for checkpoint resharding, declared at every TP size.
+        if norm_layout == "per_head" or (across_tp and norm_type == "scalenorm"):
+            mpu.set_tp_layout(parameter)
+        else:
+            # Without across_tp the statistics cover only this rank's heads,
+            # so the values only make sense at this TP size.
+            mpu.set_tp_layout(parameter, partition_dim=0, reshardable=across_tp)
         if world_size == 1:
             continue
         if norm_layout == "per_head":
@@ -320,6 +327,12 @@ class ParallelMLP(nn.Module):
             skip_bias_add=True,
             bias=neox_args.use_bias_in_mlp,
         )
+        if self.is_gated:
+            # Each rank holds [its value half | its gate half].
+            for param in (self.linear1.weight, self.linear1.bias):
+                mpu.set_tp_layout(
+                    param, partition_dim=0, parts=mpu.split_in_halves(ffn_dim)
+                )
         # Project back to h.
         self.linear2 = RowParallelLinear(
             neox_args=neox_args,
@@ -407,6 +420,9 @@ class ParallelLinear(nn.Module):
                 skip_bias_add=False,
                 seq_dim=1,  # important: must mark that this layer receives shape [b, s, h] not [s, b, h] and so Seq. Parallel comms must gather along dim=1 rather than dim=0
             )
+            # Rows past the tokenizer's vocabulary are padding, sized by the TP size.
+            for param in (self.final_linear.weight, self.final_linear.bias):
+                mpu.set_tp_layout(param, partition_dim=0, vocab=True)
         else:
             if not self.is_rm:
                 print(
@@ -649,6 +665,15 @@ class ParallelSelfAttention(nn.Module):
                 init_method=init_method,
                 bias=qkv_bias,
             )
+            # Each rank holds [its Q | its K | its V] (see gqa_project). Without
+            # GQA the heads are interleaved, so the plain split is right.
+            qkv_parts = (
+                neox_args.hidden_size,
+                self.kv_hidden_size,
+                self.kv_hidden_size,
+            )
+            for param in (self.query_key_value.weight, self.query_key_value.bias):
+                mpu.set_tp_layout(param, partition_dim=0, parts=qkv_parts)
 
         self.norm_factor, coeff = _get_attention_scaling(
             hidden_size_per_attention_head=self.hidden_size_per_attention_head,

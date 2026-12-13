@@ -204,6 +204,22 @@ class ParallelMambaBlock(nn.Module):
             parallel_output=False,
         )
 
+        # Layouts for checkpoint resharding. Each rank's in_proj holds [its x |
+        # its z]; the tensors below hold this rank's d_inner channels.
+        for param in (self.in_proj.weight, self.in_proj.bias):
+            mpu.set_tp_layout(
+                param, partition_dim=0, parts=mpu.split_in_halves(2 * self.d_inner)
+            )
+        for param in (
+            self.conv1d.weight,
+            self.conv1d.bias,
+            self.dt_proj.weight,
+            self.dt_proj.bias,
+            self.A_log,
+            self.D,
+        ):
+            mpu.set_tp_layout(param, partition_dim=0)
+
     def selective_scan(
         self,
         x,

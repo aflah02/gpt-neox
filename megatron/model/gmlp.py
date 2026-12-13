@@ -133,6 +133,16 @@ class GMLPBlock(nn.Module):
             skip_bias_add=True,
         )
 
+        # Layouts for checkpoint resharding. Each rank's input_linear holds [its
+        # residual half | its gate half]. The spatial gating unit only sees this
+        # rank's features, so its tensors only make sense at this TP size.
+        for param in (self.input_linear.weight, self.input_linear.bias):
+            mpu.set_tp_layout(
+                param, partition_dim=0, parts=mpu.split_in_halves(ff_dim * 2)
+            )
+        for param in self.sgu.parameters():
+            mpu.set_tp_layout(param, partition_dim=0, reshardable=False)
+
     def forward(self, args):
         assert len(args) == 2, "GMLPBlock expects 2 arguments"
         x, attention_mask = args
