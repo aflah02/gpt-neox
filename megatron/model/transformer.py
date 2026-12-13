@@ -33,7 +33,7 @@ from .norms import get_norm
 from megatron import mpu
 from megatron.model.fused_softmax import FusedScaleMaskSoftmax
 from megatron.model.parameterization import output_multiplier, residual_multiplier
-from megatron.model.activations import gegelu, get_activation
+from megatron.model.activations import clamped_swiglu, gegelu, get_activation
 from megatron.model.utils import (
     exists,
     get_fusion_type,
@@ -253,6 +253,25 @@ def _apply_qk_norm_across_tp(
     return query_layer, key_layer
 
 
+def swiglu_limit_for_layer(neox_args, layer_number=None):
+    """The SwiGLU clamping bound for the decoder layer at zero-based global
+    index `layer_number`, or None if that layer's SwiGLU is not clamped.
+
+    swiglu_limit is either one bound for every layer or a per-layer list, in
+    which a 0 or None entry leaves that layer unclamped.
+    """
+    limit = neox_args.swiglu_limit
+    if isinstance(limit, (list, tuple)):
+        if layer_number is None:
+            raise ValueError(
+                "A per-layer swiglu_limit list needs the MLP's layer_number."
+            )
+        limit = limit[layer_number]
+    if limit is None or limit == 0:
+        return None
+    return float(limit)
+
+
 class ParallelMLP(nn.Module):
     """MLP.
 
@@ -260,6 +279,10 @@ class ParallelMLP(nn.Module):
     hidden dimension, perform nonlinear transformation, and project the
     state back into h hidden dimension. At the end, dropout is also
     applied.
+
+    `layer_number` is the zero-based global index of the decoder layer that
+    owns this MLP; it is only needed for per-layer settings (a swiglu_limit
+    list).
     """
 
     def __init__(
@@ -269,6 +292,7 @@ class ParallelMLP(nn.Module):
         output_layer_init_method,
         parallel_output=False,
         multiple_of=256,
+        layer_number=None,
     ):
         super().__init__()
         assert (
@@ -292,6 +316,7 @@ class ParallelMLP(nn.Module):
         ffn_dim_in = ffn_dim
         if self.is_gated:
             # set activation function to be gated implementation
+            is_swiglu = neox_args.activation in ("swiglu", "swiglu_step")
             self.activation_func = Gated_Activation(
                 self.activation_func,
                 (swiglu is not None)
@@ -299,6 +324,12 @@ class ParallelMLP(nn.Module):
                 and neox_args.use_flashattn_swiglu,
                 use_gegelu=neox_args.activation == "gegelu",
                 gegelu_limit=neox_args.gegelu_limit,
+                swiglu_limit=(
+                    swiglu_limit_for_layer(neox_args, layer_number)
+                    if is_swiglu
+                    else None
+                ),
+                swiglu_clamp_after_silu=neox_args.activation == "swiglu_step",
             )
             # auto scale so gated activations has equal parameters
             ffn_dim = int(ffn_dim * 2 / 3)
@@ -351,13 +382,23 @@ class ParallelMLP(nn.Module):
 
 class Gated_Activation(torch.nn.Module):
     def __init__(
-        self, activation_func, use_swiglu=False, use_gegelu=False, gegelu_limit=None
+        self,
+        activation_func,
+        use_swiglu=False,
+        use_gegelu=False,
+        gegelu_limit=None,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
     ):
         super().__init__()
         self.activation_func = activation_func
         self.use_swiglu = use_swiglu
         self.use_gegelu = use_gegelu
         self.gegelu_limit = gegelu_limit
+        # Clamped SwiGLU: DeepSeek-V4 clamps the gate before SiLU, SwiGLU-step
+        # (Step-3.5-Flash, Step-5) after it. None means plain SwiGLU.
+        self.swiglu_limit = swiglu_limit
+        self.swiglu_clamp_after_silu = swiglu_clamp_after_silu
 
     def forward(self, x, bias=None):
         x, gate = x.chunk(2, dim=-1)
@@ -369,6 +410,10 @@ class Gated_Activation(torch.nn.Module):
             # Phi-3-small interleaves the halves in its up_proj (gate on even
             # rows, x on odd rows); converters must move them into this layout.
             return gegelu(x, gate, self.gegelu_limit)
+        if self.swiglu_limit is not None:
+            return clamped_swiglu(
+                x, gate, self.swiglu_limit, self.swiglu_clamp_after_silu
+            )
         if not self.use_swiglu:
             intermediate_parallel = self.activation_func(gate)
             return intermediate_parallel * x
@@ -1461,6 +1506,7 @@ class ParallelTransformerLayer(nn.Module):
                 output_layer_init_method=output_layer_init_method,
                 parallel_output=self.gpt_j_residual,
                 multiple_of=neox_args.mlp_multiple_of,
+                layer_number=layer_number,
                 **kw,
             )
 

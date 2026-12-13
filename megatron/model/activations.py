@@ -44,7 +44,10 @@ def get_activation(neox_args):
     elif neox_args.activation == "bilinear":
         is_gated = True
         activation_func = lambda x: x
-    elif neox_args.activation == "swiglu":
+    elif neox_args.activation in ("swiglu", "swiglu_step"):
+        # For "swiglu_step", and for "swiglu" with swiglu_limit set, ParallelMLP
+        # applies the clamped SwiGLU through clamped_swiglu; this is only the
+        # gate's nonlinearity.
         is_gated = True
         activation_func = swish
     elif neox_args.activation == "glu":
@@ -169,3 +172,61 @@ def gegelu(x, gate, limit: Optional[float] = None):
         gate = torch.where(torch.isinf(gate), gate, gate.clamp(max=limit))
         x = torch.where(torch.isinf(x), x, x.clamp(min=-limit, max=limit))
     return quick_gelu(gate) * (x + 1)
+
+
+def _clamped_swiglu_math(x, gate, limit: float, clamp_after_silu: bool):
+    # At least fp32: half-precision inputs are widened, fp64 ones are kept.
+    compute_dtype = torch.promote_types(x.dtype, torch.float32)
+    gate = gate.to(compute_dtype)
+    if clamp_after_silu:
+        activated = F.silu(gate).clamp(max=limit)
+    else:
+        activated = F.silu(gate.clamp(max=limit))
+    return activated * x.to(compute_dtype).clamp(min=-limit, max=limit)
+
+
+class ClampedSwiGLU(torch.autograd.Function):
+    """SwiGLU, silu(gate) * x, with the gate bounded above by ``limit`` and
+    ``x`` clamped to ``[-limit, limit]``.
+
+    ``clamp_after_silu`` picks where the gate is clamped:
+
+    - False (DeepSeek-V4's ``swiglu_limit``): before SiLU,
+      ``silu(gate.clamp(max=limit)) * x.clamp(-limit, limit)``.
+    - True (SwiGLU-step, from Step-3.5-Flash and Step-5): after SiLU,
+      ``silu(gate).clamp(max=limit) * x.clamp(-limit, limit)``.
+
+    The math runs in (at least) fp32 and only the product is rounded back to
+    the input dtype, as in the DeepSeek-V4 and Step-5 reference
+    implementations. Only the two inputs are saved for backward, in their own
+    dtype, and backward recomputes the fp32 math under autograd, so the clamp
+    adds no activation memory and its gradients are exactly autograd's
+    (including PyTorch's convention for the gradient at the clamp bound).
+    """
+
+    @staticmethod
+    def forward(ctx, x, gate, limit, clamp_after_silu):
+        ctx.save_for_backward(x, gate)
+        ctx.limit = limit
+        ctx.clamp_after_silu = clamp_after_silu
+        return _clamped_swiglu_math(x, gate, limit, clamp_after_silu).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, gate = ctx.saved_tensors
+        with torch.enable_grad():
+            x = x.detach().requires_grad_()
+            gate = gate.detach().requires_grad_()
+            out = _clamped_swiglu_math(x, gate, ctx.limit, ctx.clamp_after_silu)
+            # The casts inside the math return the gradients in each input's
+            # own dtype.
+            grad_x, grad_gate = torch.autograd.grad(
+                out, (x, gate), grad_output.to(out.dtype)
+            )
+        return grad_x, grad_gate, None, None
+
+
+def clamped_swiglu(x, gate, limit: float, clamp_after_silu: bool = False):
+    """Clamped SwiGLU; see ClampedSwiGLU. ``x`` and ``gate`` are the two halves
+    of the up-projection, already split by the caller."""
+    return ClampedSwiGLU.apply(x, gate, float(limit), clamp_after_silu)

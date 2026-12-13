@@ -417,6 +417,65 @@ def _validate_weight_decay_args(
         )
 
 
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_swiglu_limit(
+    swiglu_limit,
+    activation,
+    num_layers,
+    moe_num_experts,
+    te_layernorm_mlp,
+):
+    """Validate the clamped SwiGLU options (DeepSeek-V4's swiglu_limit and
+    SwiGLU-step) before model construction."""
+    if swiglu_limit is None:
+        if activation == "swiglu_step":
+            raise ValueError(
+                "activation='swiglu_step' requires swiglu_limit; without it, it "
+                "is plain 'swiglu'."
+            )
+        return
+
+    if activation not in ("swiglu", "swiglu_step"):
+        raise ValueError(
+            "swiglu_limit is only used by activation='swiglu' or 'swiglu_step', "
+            f"but activation is {activation!r}."
+        )
+
+    if isinstance(swiglu_limit, list):
+        if len(swiglu_limit) != num_layers:
+            raise ValueError(
+                f"A per-layer swiglu_limit needs one entry per layer ({num_layers}), "
+                f"got {len(swiglu_limit)}."
+            )
+        if not all(
+            limit is None or (_is_number(limit) and limit >= 0)
+            for limit in swiglu_limit
+        ):
+            raise ValueError(
+                "swiglu_limit entries must be positive numbers, or 0 or null to "
+                f"leave a layer unclamped; got {swiglu_limit}."
+            )
+    elif not _is_number(swiglu_limit) or swiglu_limit <= 0:
+        raise ValueError(
+            "swiglu_limit must be a positive number or a per-layer list, got "
+            f"{swiglu_limit!r}."
+        )
+
+    if moe_num_experts > 1:
+        raise ValueError(
+            "swiglu_limit is not supported with MoE: the expert MLPs apply the "
+            "activation without gating, so they can't clamp it."
+        )
+    if te_layernorm_mlp:
+        raise ValueError(
+            "swiglu_limit is not supported with te_layernorm_mlp: Transformer "
+            "Engine's LayerNormMLP computes SwiGLU without the clamp."
+        )
+
+
 def _reject_renamed_args(config):
     if "use_qk_layernorm" in config:
         raise ValueError(
@@ -1993,6 +2052,14 @@ class NeoXArgs(*BASE_CLASSES):
                 "activation='gegelu' is not supported with MoE: the expert MLPs "
                 "apply the activation without its gating and clamping."
             )
+
+        _validate_swiglu_limit(
+            swiglu_limit=self.swiglu_limit,
+            activation=self.activation,
+            num_layers=self.num_layers,
+            moe_num_experts=self.moe_num_experts,
+            te_layernorm_mlp=self.te_layernorm_mlp,
+        )
 
         if self.use_bias_in_output_layer and not self.no_weight_tying:
             raise ValueError(

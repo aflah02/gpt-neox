@@ -588,13 +588,15 @@ Model Arguments
 
     Pad the vocab size to be divisible by this value. This is added for computational efficiency reasons.
 
-- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'bilinear', 'glu', 'gegelu', 'squared_relu']
+- **activation**: typing.Literal['gelu', 'geglu', 'relu', 'softsign', 'swish', 'mish', 'silu', 'reglu', 'swiglu', 'swiglu_step', 'bilinear', 'glu', 'gegelu', 'squared_relu']
 
     Default = gelu
 
-    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "bilinear", "glu", "gegelu", "squared_relu"]
+    Activation function to use - choose from ["gelu", "geglu", "relu", "softsign", "swish", "mish", "silu", "reglu", "swiglu", "swiglu_step", "bilinear", "glu", "gegelu", "squared_relu"]
 
     "gegelu" is Phi-3-small's gated activation, quick_gelu(gate) * (x + 1), with optional clamping set by gegelu_limit.
+
+    "swiglu_step" is SwiGLU-step, the clamped SwiGLU of Step-3.5-Flash and Step-5: silu(gate).clamp(max=swiglu_limit) * x.clamp(-swiglu_limit, swiglu_limit). It clamps the gate after SiLU, where "swiglu" with swiglu_limit set (DeepSeek-V4) clamps it before. It requires swiglu_limit.
 
 - **use_flashattn_swiglu**: bool
 
@@ -607,6 +609,14 @@ Model Arguments
     Default = None
 
     Clamping bound for activation="gegelu" (Phi-3-small uses 20). The gate half is clamped to at most gegelu_limit and the linear half to [-gegelu_limit, gegelu_limit]; infinite values are left unclamped. None (the default) disables clamping. Must be positive, and can only be set with activation="gegelu".
+
+- **swiglu_limit**: typing.Union[float, int, list]
+
+    Default = None
+
+    Clamping bound for activation="swiglu" or "swiglu_step". The linear half is clamped to [-swiglu_limit, swiglu_limit] and the gate is bounded above by swiglu_limit: before SiLU with "swiglu", silu(gate.clamp(max=swiglu_limit)), as in DeepSeek-V4 (swiglu_limit 10), and after SiLU with "swiglu_step", silu(gate).clamp(max=swiglu_limit), as in Step-3.5-Flash and Step-5 (7). The clamped SwiGLU is computed in fp32 and rounded back once, as in the DeepSeek-V4 and Step-5 reference code, and it replaces flash attention's swiglu (use_flashattn_swiglu) on the layers it clamps.
+
+    Either one positive number for every layer, or a list with one entry per layer (num_layers entries, indexed by zero-based global layer index) where 0 or null leaves that layer unclamped, as in Step-3.5-Flash's per-layer swiglu_limits. None (the default) disables clamping; activation="swiglu_step" requires it to be set. Only the dense MLP supports it: it can't be used with MoE (the expert MLPs don't gate their activation) or with te_layernorm_mlp.
 
 - **scaled_upper_triang_masked_softmax_fusion**: bool
 

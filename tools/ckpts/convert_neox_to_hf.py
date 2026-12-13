@@ -330,6 +330,14 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"activation='squared_relu' cannot be exported to {architecture}: its "
             "Hugging Face MLP is gated. Export with --architecture neox instead."
         )
+    swiglu_limit = get_key(neox_config, "swiglu_limit")
+    if isinstance(swiglu_limit, list):
+        swiglu_limit = any(limit for limit in swiglu_limit)
+    if activation in ("swiglu", "swiglu_step") and swiglu_limit:
+        raise NotImplementedError(
+            f"swiglu_limit (activation={activation!r}) cannot be exported to "
+            f"{architecture}: its Hugging Face MLP has no SwiGLU clamp."
+        )
 
     def gated_ffn_size(neox_config):
         # The width of the gated MLP that NeoX builds (see ParallelMLP)
@@ -400,9 +408,10 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                     "num-kv-heads",
                     get_key(neox_config, "num-attention-heads"),
                 ),
-                "hidden_act": get_key(
-                    neox_config, "activation", default="silu"
-                ).replace("swiglu", "silu"),
+                # An unclamped swiglu_step (all-zero swiglu_limit) is plain SwiGLU
+                "hidden_act": get_key(neox_config, "activation", default="silu")
+                .replace("swiglu_step", "swiglu")
+                .replace("swiglu", "silu"),
                 "rms_norm_eps": get_key(neox_config, "rms-norm-epsilon", 1.0e-6),
                 "bos_token_id": tokenizer.eod,
                 "eos_token_id": tokenizer.eod,
