@@ -34,10 +34,14 @@ from megatron.resharding import (
     SEQUENTIAL_NAMING,
     build_param_specs,
     canonical_param_name,
+    check_target_layout,
     merge_param_specs,
+    model_constraints,
+    padded_vocab_size,
     run_param_name,
     tp_slice,
     universal_checkpoint_info,
+    validate_target_layout,
 )
 
 pytestmark = pytest.mark.cpu
@@ -369,3 +373,160 @@ def test_tp_slice_rejects_uneven_splits():
     spec = _spec((12, 4), 0, (8, 2, 2))
     with pytest.raises(ValueError, match="does not split"):
         tp_slice(torch.zeros(12, 4), spec, 4, 0)
+
+
+# ---------------------------------------------------------------- validation
+
+
+def _constraints(**overrides):
+    return model_constraints(_neox_args(num_layers=4, **overrides))
+
+
+def test_constraints_list_sizes_tp_must_divide():
+    constraints = _constraints(num_kv_heads=2)
+    assert constraints["tp_must_divide"] == {
+        "num_attention_heads": 4,
+        "num_kv_heads": 2,
+    }
+    assert constraints["tp_fixed"] == constraints["tp_must_be_one"] == []
+    assert constraints["one_stage_or_fixed"] == []
+    assert constraints["num_layers"] == 4
+
+
+def test_constraints_include_experts_only_with_moe_layers():
+    constraints = _constraints(moe_num_experts=6, moe_expert_interval=2)
+    assert constraints["tp_must_divide"]["moe_num_experts"] == 6
+    assert "moe_num_experts" not in _constraints()["tp_must_divide"]
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        (dict(attention_config=[[["gmlp"], "all"]]), "gMLP"),
+        (dict(use_qk_norm=True, qk_norm_type="across_heads"), "Q/K norm"),
+        (dict(use_v_norm=True, v_norm_type="across_heads"), "V norm"),
+    ],
+)
+def test_constraints_flag_models_tied_to_their_tp_size(overrides, reason):
+    (fixed,) = _constraints(**overrides)["tp_fixed"]
+    assert reason in fixed
+
+
+def test_cross_tp_norms_can_change_tp_size():
+    constraints = _constraints(
+        use_qk_norm=True, qk_norm_type="across_heads", qk_norm_across_tp=True
+    )
+    assert constraints["tp_fixed"] == []
+
+
+def test_constraints_flag_rwkv_and_relative_position_bias():
+    assert _constraints(attention_config=[[["rwkv"], "all"]])["tp_must_be_one"]
+    assert _constraints(pos_emb="rpe")["one_stage_or_fixed"]
+
+
+def _metadata(tp=2, pp=1, params=None, **constraints):
+    base = dict(
+        tp_must_divide={"num_attention_heads": 8},
+        tp_fixed=[],
+        tp_must_be_one=[],
+        one_stage_or_fixed=[],
+        num_layers=4,
+    )
+    base.update(constraints)
+    if params is None:
+        params = {
+            "2.attention.query_key_value.weight": _spec([32, 8], 0, (16, 8, 8)),
+            "2.attention.dense.weight": _spec([8, 16], 1),
+            "2.input_layernorm.weight": _spec([8]),
+        }
+    return dict(layout=dict(tp=tp, pp=pp, dp=4), constraints=base, params=params)
+
+
+@pytest.mark.parametrize("tp, pp", [(1, 0), (2, 1), (4, 4), (8, 2), (1, 2)])
+def test_valid_layouts_pass(tp, pp):
+    assert check_target_layout(_metadata(), tp, pp) == []
+
+
+def test_tp_must_divide_heads():
+    errors = check_target_layout(_metadata(), 3, 1)
+    assert (
+        "num_attention_heads (8) is not divisible by model_parallel_size 3" in errors[0]
+    )
+
+
+def test_every_part_must_split_evenly():
+    params = {"2.attention.query_key_value.weight": _spec([12, 8], 0, (8, 2, 2))}
+    errors = check_target_layout(_metadata(params=params), 4, 1)
+    assert any("don't split evenly" in e for e in errors)
+
+
+def test_vocabulary_tensors_are_not_checked_for_even_splits():
+    spec = dict(_spec([50, 8], 0), vocab=True)
+    assert (
+        check_target_layout(_metadata(params={"0.word_embeddings.weight": spec}), 4, 1)
+        == []
+    )
+
+
+def test_tp_fixed_models_keep_their_tp_size():
+    metadata = _metadata(tp_fixed=["gMLP"])
+    assert check_target_layout(metadata, 2, 1) == []
+    (error,) = check_target_layout(metadata, 4, 1)
+    assert "can't change from 2: gMLP" in error
+
+
+def test_unreshardable_parameters_keep_their_tp_size():
+    params = {"2.sgu.proj.weight": dict(_spec([16, 8], 0), reshardable=False)}
+    assert check_target_layout(_metadata(params=params), 2, 1) == []
+    (error,) = check_target_layout(_metadata(params=params), 1, 1)
+    assert "only make sense at model_parallel_size 2" in error
+
+
+def test_rwkv_needs_tp_one():
+    metadata = _metadata(tp=1, tp_must_be_one=["RWKV"])
+    assert check_target_layout(metadata, 1, 4) == []
+    assert check_target_layout(metadata, 2, 1) == ["RWKV."]
+
+
+@pytest.mark.parametrize("pp, ok", [(0, True), (1, True), (2, False)])
+def test_relative_position_bias_keeps_the_number_of_stages(pp, ok):
+    metadata = _metadata(pp=0, one_stage_or_fixed=["rpe"])
+    assert (check_target_layout(metadata, 2, pp) == []) == ok
+
+
+def test_more_stages_than_layers_is_rejected():
+    (error,) = check_target_layout(_metadata(), 2, 5)
+    assert "more than the 4 layers" in error
+
+
+def test_frozen_parameters_are_rejected():
+    params = {"2.input_layernorm.weight": dict(_spec([8]), trainable=False)}
+    (error,) = check_target_layout(_metadata(params=params), 2, 1)
+    assert "frozen: 2.input_layernorm.weight" in error
+
+
+def test_validate_target_layout_lists_every_problem():
+    with pytest.raises(ValueError) as info:
+        validate_target_layout(_metadata(tp_fixed=["gMLP"]), 3, 5)
+    message = str(info.value)
+    assert "model_parallel_size 3, pipe_parallel_size 5" in message
+    assert message.count("\n- ") == 4
+
+
+@pytest.mark.parametrize(
+    "vocab, divisible_by, tp, padded",
+    [
+        (50257, 128, 1, 50304),
+        (50257, 128, 2, 50432),
+        (512, 128, 4, 512),
+        (500, 96, 4, 768),
+    ],
+)
+def test_padded_vocab_size_matches_the_tokenizer(vocab, divisible_by, tp, padded):
+    from megatron.tokenizer.tokenizer import _vocab_size_with_padding
+
+    args = SimpleNamespace(
+        make_vocab_size_divisible_by=divisible_by, model_parallel_size=tp, rank=1
+    )
+    assert _vocab_size_with_padding(vocab, args) == padded
+    assert padded_vocab_size(vocab, divisible_by, tp) == padded

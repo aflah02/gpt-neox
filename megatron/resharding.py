@@ -250,3 +250,155 @@ def universal_checkpoint_info(
         # The output stage holds a copy of the tied embedding; keep stage 0's.
         info[ds.PIPELINE_REPLICATED_PARAMETER_PATTERNS] = [f"^{re.escape(TIED_PREFIX)}"]
     return info
+
+
+# ------------------------------------------------------------------ validation
+
+
+def padded_vocab_size(vocab_size: int, divisible_by: int, tp_size: int) -> int:
+    """The padded vocabulary size NeoX uses (see _vocab_size_with_padding)."""
+    multiple = divisible_by * tp_size
+    return -(-vocab_size // multiple) * multiple
+
+
+def _num_stages(pipe_parallel_size: int) -> int:
+    # pipe_parallel_size 0 runs the sequential model: one stage.
+    return max(int(pipe_parallel_size), 1)
+
+
+def model_constraints(neox_args) -> dict:
+    """What a new layout must satisfy that the parameter shapes don't show.
+
+    tp_must_divide: sizes the tensor-parallel size has to divide.
+    tp_fixed: reasons the model computes something different at another TP size.
+    tp_must_be_one: reasons the model only runs without tensor parallelism.
+    one_stage_or_fixed: reasons parameter names depend on the pipeline stages.
+    """
+    from megatron.model.transformer import is_moe_layer
+
+    layer_types = set(neox_args.attention_config)
+    tp_must_divide = {"num_attention_heads": neox_args.num_attention_heads}
+    if neox_args.num_kv_heads:
+        tp_must_divide["num_kv_heads"] = neox_args.num_kv_heads
+    if any(is_moe_layer(neox_args, i) for i in range(neox_args.num_layers)):
+        tp_must_divide["moe_num_experts"] = neox_args.moe_num_experts
+
+    tp_fixed = []
+    if layer_types & {"gmlp", "amlp"}:
+        tp_fixed.append(
+            "gMLP/aMLP spatial gating units work on each rank's own features"
+        )
+    for name, label in (("qk_norm", "Q/K"), ("v_norm", "V")):
+        if (
+            getattr(neox_args, f"use_{name}")
+            and getattr(neox_args, f"{name}_type") == "across_heads"
+            and not getattr(neox_args, f"{name}_across_tp")
+        ):
+            tp_fixed.append(
+                f"the across-heads {label} norm computes its statistics over each "
+                f"rank's heads ({name}_across_tp is off)"
+            )
+
+    tp_must_be_one = []
+    if "rwkv" in layer_types:
+        tp_must_be_one.append("RWKV layers only run with model_parallel_size 1")
+
+    one_stage_or_fixed = []
+    if neox_args.pos_emb == "rpe":
+        one_stage_or_fixed.append(
+            "the relative position bias (pos_emb: rpe) is shared by the layers of "
+            "each pipeline stage and saved under that stage's first layer"
+        )
+    return {
+        "tp_must_divide": tp_must_divide,
+        "tp_fixed": tp_fixed,
+        "tp_must_be_one": tp_must_be_one,
+        "one_stage_or_fixed": one_stage_or_fixed,
+        "num_layers": neox_args.num_layers,
+    }
+
+
+def _first(names, limit=3):
+    names = sorted(names)
+    shown = ", ".join(names[:limit])
+    return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def check_target_layout(metadata: dict, tp: int, pipe_parallel_size: int) -> list:
+    """Every reason the checkpoint described by `metadata` cannot be resharded
+    to `tp` tensor-parallel ranks and `pipe_parallel_size` (an empty list if it
+    can). Data parallelism needs no checks: any size works."""
+    errors = []
+    source = metadata["layout"]
+    constraints = metadata["constraints"]
+    tp_changes = tp != source["tp"]
+    if tp < 1:
+        errors.append(f"model_parallel_size must be at least 1, got {tp}.")
+        return errors
+
+    for name, size in constraints["tp_must_divide"].items():
+        if size % tp:
+            errors.append(
+                f"{name} ({size}) is not divisible by model_parallel_size {tp}."
+            )
+    if tp_changes:
+        for reason in constraints["tp_fixed"]:
+            errors.append(
+                f"model_parallel_size can't change from {source['tp']}: {reason}."
+            )
+    if tp > 1:
+        for reason in constraints["tp_must_be_one"]:
+            errors.append(f"{reason}.")
+
+    stages, source_stages = _num_stages(pipe_parallel_size), _num_stages(source["pp"])
+    if stages != source_stages:
+        for reason in constraints["one_stage_or_fixed"]:
+            errors.append(
+                f"The number of pipeline stages can't change from {source_stages}: "
+                f"{reason}."
+            )
+    if stages > constraints["num_layers"]:
+        errors.append(
+            f"pipe_parallel_size {pipe_parallel_size} is more than the "
+            f"{constraints['num_layers']} layers."
+        )
+
+    uneven, fixed, frozen = [], [], []
+    for name, spec in metadata["params"].items():
+        if not spec["trainable"]:
+            frozen.append(name)
+        dim = spec["partition_dim"]
+        if dim is None or spec["vocab"]:
+            # Vocabulary tensors are re-padded for the new TP size.
+            continue
+        sizes = spec["parts"] or [spec["shape"][dim]]
+        if any(size % tp for size in sizes):
+            uneven.append(name)
+        if tp_changes and not spec["reshardable"]:
+            fixed.append(name)
+    if uneven:
+        errors.append(
+            f"These parameters don't split evenly into {tp} tensor-parallel ranks: "
+            f"{_first(uneven)}."
+        )
+    if fixed:
+        errors.append(
+            f"These parameters only make sense at model_parallel_size "
+            f"{source['tp']}: {_first(fixed)}."
+        )
+    if frozen:
+        errors.append(
+            "Universal checkpoints only carry trainable parameters, and these are "
+            f"frozen: {_first(frozen)}."
+        )
+    return errors
+
+
+def validate_target_layout(metadata: dict, tp: int, pipe_parallel_size: int) -> None:
+    """Raise ValueError listing every reason `check_target_layout` finds."""
+    errors = check_target_layout(metadata, tp, pipe_parallel_size)
+    if errors:
+        target = f"model_parallel_size {tp}, pipe_parallel_size {pipe_parallel_size}"
+        raise ValueError(
+            f"Can't reshard this checkpoint to {target}:\n- " + "\n- ".join(errors)
+        )
