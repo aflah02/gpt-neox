@@ -1,0 +1,132 @@
+# Based on https://huggingface.co/marin-community/marin-32b-base/blob/main/config.json
+#
+# Stage 2 of Marin 32B pretraining (iterations 80,000 to 160,000, about 2.7T
+# tokens; phase 3 in Marin's 32B retrospective). Stage 1 kept hitting loss
+# spikes, so Marin switched to the Qwen3 architecture, which adds QK-norm, and
+# continued from stage 1's final checkpoint. 32B-stage3-mantis-part1.yml
+# continues from this stage's final checkpoint. Settings follow Marin's 32B
+# retrospective (https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/)
+# and the Levanter experiment script for this stage
+# (https://github.com/marin-community/marin/blob/fe373c233ee7288cbf8e7600765c3fc6fb6fa3ac/experiments/tootsie/exp1395_qwen3_32b.py).
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # The Marin tokenizer (a Llama 3 variant) has 128,256 tokens (a multiple of
+  # 256), so no extra padding is needed and the embedding matches HF for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings (OLMo 2 32B's dimensions)
+  "num_layers": 64,
+  "hidden_size": 5120,
+  "intermediate_size": 82944, # 27648*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 40, # head_dim 128
+  "num_kv_heads": 8,
+  # Pretrained on 4,096-token sequences
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  # Llama 3's RoPE, used throughout pretraining
+  "rotary_emb_base": 500000,
+  "rope_scaling": {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192},
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 64]],
+  # Qwen3's QK-norm: separate RMSNorms for queries and keys over each head's
+  # 128 dims (shared by all heads), applied before RoPE
+  "use_qk_norm": true,
+  "qk_norm": "rmsnorm",
+  "qk_norm_type": "per_head",
+  "qk_norm_separate": true,
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "<|end_of_text|>", # Marin's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/marin-tokenizer/tokenizer.json",
+
+  # Continue from stage 1's final checkpoint (iteration 80,000), optimizer state
+  # included, with this config's LR schedule in place of the checkpointed one.
+  # Marin added the Q/K norm weights, initialized to 1, when it switched
+  # architectures. NeoX loads checkpoints strictly, so add them (and their
+  # optimizer state) to stage 1's checkpoint before loading it.
+  # "load": "/path/to/marin-32b-stage1/checkpoints",
+  "override_lr_scheduler": true,
+
+  # Same mixture as stage 1: Nemotron-CC's seven subsets, StarCoder Data and
+  # Proof-Pile 2, weighted by size and tokenized with the Marin tokenizer
+  "train_data_paths": [
+    "/path/to/nemotron_cc/medium_text_document",
+    "/path/to/nemotron_cc/hq_synth_text_document",
+    "/path/to/nemotron_cc/medium_low_text_document",
+    "/path/to/nemotron_cc/hq_actual_text_document",
+    "/path/to/nemotron_cc/medium_high_text_document",
+    "/path/to/nemotron_cc/low_actual_text_document",
+    "/path/to/nemotron_cc/low_synth_text_document",
+    "/path/to/starcoderdata_text_document",
+    "/path/to/proofpile_2_text_document"
+  ],
+  "train_data_weights": [
+    0.306933426321448,
+    0.246999680353355,
+    0.139845407258885,
+    0.0829546610292622,
+    0.0748908479353733,
+    0.063677788916979,
+    0.0570015328509575,
+    0.0227021765030657,
+    0.00499447883067445
+  ],
+  # Held-out data for evaluation
+  "valid_data_paths": ["/path/to/valid_text_document"],
+  "test_data_paths": ["/path/to/test_text_document"],
+
+  # The LR holds at 7e-4. Marin warmed it back up linearly from 7e-5 over the
+  # first 1,000 steps, for the new norm weights; NeoX's warmup always starts
+  # from 0 at iteration 0, so this config goes straight to 7e-4.
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 0.0007,
+      "betas": [0.9, 0.95],
+      "eps": 1.0e-8
+    }
+  },
+  "weight_decay": 0.05,
+  # No weight decay on the input embeddings, norms or biases
+  "weight_decay_exclude": ["norms", "biases", "input_embeddings"],
+  # Z-loss on the final logits
+  "z_loss": 1.0e-4,
+  # Stage 1's spike guards stay on: gradient clipping at 0.2 and Levanter's
+  # skip_bad_steps (same rule and defaults as skip_step_on_spike). Marin also
+  # kept clipping each update's norm to 2 standard deviations above its
+  # rolling mean over 128 steps; NeoX has no update-norm clipping, so that's
+  # left out.
+  "gradient_clipping": 0.2,
+  "skip_step_on_spike": true,
+
+  "train_iters": 160000,
+  "lr_decay_style": "constant",
+  "warmup": 0.0,
+
+  # 8,192 sequences of 4,096 tokens (about 33.6M tokens) per step, split across
+  # data-parallel GPUs. Raise gradient_accumulation_steps to shrink the
+  # per-GPU micro batch.
+  "train_batch_size": 8192,
+
+  # Levanter keeps parameters and gradients in fp32 and computes in bf16
+  "precision": "bfloat16",
+  "fp32_allreduce": true
+}

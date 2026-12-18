@@ -1,0 +1,168 @@
+# Based on https://huggingface.co/marin-community/marin-32b-base/blob/main/config.json
+#
+# Stage 3 of Marin 32B pretraining, the "Mantis" cooldown, part 2 of 2
+# (iterations 174,000 to 192,000; phase 4 in Marin's 32B retrospective). It
+# continues from the final checkpoint of 32B-stage3-mantis-part1.yml with
+# Python from Common Pile's Stack v2 EDU added to the mixture, and keeps part
+# 1's LR schedule. Settings follow Marin's 32B retrospective
+# (https://marin.readthedocs.io/en/latest/reports/marin-32b-retro/) and the
+# Levanter experiment script for this stage
+# (https://github.com/marin-community/marin/blob/ee163702c5bc71c9bbba3238db84b6ee86e826a7/experiments/tootsie/exp1529_32b_mantis_cooldown.py).
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_kv_heads (8)
+  "model_parallel_size": 1,
+  # The Marin tokenizer (a Llama 3 variant) has 128,256 tokens (a multiple of
+  # 256), so no extra padding is needed and the embedding matches HF for any
+  # valid model_parallel_size.
+  "make_vocab_size_divisible_by": 1,
+
+  # model settings (OLMo 2 32B's dimensions)
+  "num_layers": 64,
+  "hidden_size": 5120,
+  "intermediate_size": 82944, # 27648*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 40, # head_dim 128
+  "num_kv_heads": 8,
+  # Pretrained on 4,096-token sequences
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  # Llama 3's RoPE, used throughout pretraining
+  "rotary_emb_base": 500000,
+  "rope_scaling": {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192},
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  "norm": "rmsnorm",
+  "rms_norm_epsilon": 1.0e-5,
+  "attention_config": [[["flash"], 64]],
+  # Qwen3's QK-norm: separate RMSNorms for queries and keys over each head's
+  # 128 dims (shared by all heads), applied before RoPE
+  "use_qk_norm": true,
+  "qk_norm": "rmsnorm",
+  "qk_norm_type": "per_head",
+  "qk_norm_separate": true,
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 256,
+
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "<|end_of_text|>", # Marin's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/marin-tokenizer/tokenizer.json",
+
+  # Continue from part 1's final checkpoint (iteration 174,000), optimizer
+  # state included. The LR schedule below is part 1's.
+  # "load": "/path/to/marin-32b-stage3-part1/checkpoints",
+  "override_lr_scheduler": true,
+
+  # Part 1's cooldown mixture with Python from Common Pile's Stack v2 EDU
+  # (https://huggingface.co/datasets/common-pile/stackv2_edu_filtered) added to
+  # the 30% high-quality part, which is renormalized; tokenized with the Marin
+  # tokenizer
+  "train_data_paths": [
+    "/path/to/nemotron_cc/medium_text_document",
+    "/path/to/nemotron_cc/hq_synth_text_document",
+    "/path/to/nemotron_cc/medium_low_text_document",
+    "/path/to/nemotron_cc/hq_actual_text_document",
+    "/path/to/megamath/web_text_document",
+    "/path/to/nemotron_cc/medium_high_text_document",
+    "/path/to/nemotron_cc/low_actual_text_document",
+    "/path/to/dolmino/pes2o_text_document",
+    "/path/to/marin/arxiv_markdown_text_document",
+    "/path/to/megamath/text_code_block_text_document",
+    "/path/to/nemotron_cc/low_synth_text_document",
+    "/path/to/dolmino/flan_text_document",
+    "/path/to/finemath_3_plus_text_document",
+    "/path/to/starcoderdata_text_document",
+    "/path/to/dolmino/stackexchange_text_document",
+    "/path/to/marin/stackexchange_markdown_text_document",
+    "/path/to/megamath/web_pro_text_document",
+    "/path/to/common_pile/stackv2_edu_python_text_document",
+    "/path/to/megamath/translated_code_text_document",
+    "/path/to/megamath/qa_text_document",
+    "/path/to/proofpile_2_text_document",
+    "/path/to/dolmino/wiki_text_document",
+    "/path/to/marin/wikipedia_markdown_text_document",
+    "/path/to/marin/datashop_science_qa_text_document"
+  ],
+  "train_data_weights": [
+    0.214853398425014,
+    0.172899776247348,
+    0.0978917850812193,
+    0.0580682627204835,
+    0.0536088887895999,
+    0.0524235935547613,
+    0.0445744522418853,
+    0.0437105599987384,
+    0.0437105599987384,
+    0.0408719531052198,
+    0.0399010729956703,
+    0.0255793294312755,
+    0.0255793294312755,
+    0.015891523552146,
+    0.0128648980374944,
+    0.0128648980374944,
+    0.0122697115683662,
+    0.0110066349876341,
+    0.0058504584961746,
+    0.00568794576016975,
+    0.00349613518147212,
+    0.00274601624776928,
+    0.00274601624776928,
+    0.000902799862280312
+  ],
+  # Held-out data for evaluation
+  "valid_data_paths": ["/path/to/valid_text_document"],
+  "test_data_paths": ["/path/to/test_text_document"],
+
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 0.0007,
+      "betas": [0.9, 0.95],
+      "eps": 1.0e-8
+    }
+  },
+  "min_lr": 7.0e-5,
+  # Marin used AdamC's corrected weight decay (https://arxiv.org/abs/2506.02285)
+  # during the cooldown, scaling the weight decay by LR / peak LR. NeoX doesn't
+  # support it, so the weight decay stays at 0.05.
+  "weight_decay": 0.05,
+  # No weight decay on the input embeddings, norms or biases
+  "weight_decay_exclude": ["norms", "biases", "input_embeddings"],
+  # Z-loss on the final logits
+  "z_loss": 1.0e-4,
+  # The spike guards from stages 1 and 2 stay on: gradient clipping at 0.2 and
+  # Levanter's skip_bad_steps (same rule and defaults as skip_step_on_spike).
+  # Marin also kept clipping each update's norm to 2 standard deviations above
+  # its rolling mean over 128 steps; NeoX has no update-norm clipping, so
+  # that's left out.
+  "gradient_clipping": 0.2,
+  "skip_step_on_spike": true,
+
+  # Iterations 160,000 to 192,000 (across both parts): the LR decays linearly
+  # from 7e-4 to 7e-5. NeoX's linear decay heads for 0 at lr_decay_iters, which
+  # is set so the line passes 7e-5 at iteration 192,000 (min_lr holds it
+  # there). The warmup spans the earlier iterations, so the decay starts where
+  # stage 2 stopped.
+  "train_iters": 192000,
+  "lr_decay_iters": 195556,
+  "lr_decay_style": "linear",
+  "warmup": 0.8181799586819121, # 160,000 / 195,556
+
+  # 8,192 sequences of 4,096 tokens (about 33.6M tokens) per step, split across
+  # data-parallel GPUs. Raise gradient_accumulation_steps to shrink the
+  # per-GPU micro batch.
+  "train_batch_size": 8192,
+
+  # Levanter keeps parameters and gradients in fp32 and computes in bf16
+  "precision": "bfloat16",
+  "fp32_allreduce": true
+}
