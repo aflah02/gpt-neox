@@ -651,6 +651,8 @@ If you need to supply a hostfile for use with the MPI-based DeepSpeed launcher, 
 
 We support profiling with Nsight Systems, the PyTorch Profiler, and PyTorch Memory Profiling.
 
+For a step-by-step guide, with example configs, the logs to expect, and how to read the results, see [README-PROFILING.md](README-PROFILING.md).
+
 ## Nsight Systems Profiling
 
 To use the Nsight Systems profiling, set config options `profile`, `profile_step_start`, and `profile_step_stop` (see [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/neox_arguments.md) for argument usage, and [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/prof.yml) for a sample config).
@@ -678,14 +680,14 @@ TensorBoard by following the steps [here](https://pytorch.org/tutorials/intermed
 
 ## PyTorch Memory Profiling
 
-To use PyTorch Memory Profiling, set config options `memory_profiling` and `memory_profiling_path` (see [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/neox_arguments.md) for argument usage, and [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/prof.yml) for a sample config).
+To use PyTorch Memory Profiling, set config options `memory_profiling` and `memory_profiling_path` (see [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/neox_arguments.md) for argument usage, and [here](https://github.com/EleutherAI/gpt-neox/blob/main/configs/memory_prof.yml) for a sample config). Rank 0 saves a snapshot to `memory_profiling_path/mem_snapshot_iter_<iteration>.pickle` at the end of each step from `profile_step_start` to `profile_step_stop`.
 
 ![mem-prof](images/memory_profiling.png)
 
-View the generated profile with the [memory_viz.py](https://github.com/pytorch/pytorch/blob/main/torch/cuda/_memory_viz.py) script. Run with:
+View a snapshot by dragging it onto [pytorch.org/memory_viz](https://pytorch.org/memory_viz), or turn it into an HTML page with PyTorch's [_memory_viz.py](https://github.com/pytorch/pytorch/blob/main/torch/cuda/_memory_viz.py) script:
 
 ```
-python _memory_viz.py trace_plot <generated_profile> -o trace.html
+python -m torch.cuda._memory_viz trace_plot <memory_profiling_path>/mem_snapshot_iter_<iteration>.pickle -o trace.html
 ```
 
 # Adoption and Publications

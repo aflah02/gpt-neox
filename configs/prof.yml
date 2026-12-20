@@ -1,17 +1,12 @@
-# Sample profiling config
+# Sample profiling config for Nsight Systems and the PyTorch profiler.
+# For memory snapshots, use memory_prof.yml instead. See README-PROFILING.md.
 {
-  # Turns on nsys and pytorch profiling
+  # Turns on nsys and pytorch profiling.
+  # PyTorch profiler traces are saved to tensorboard_dir (set in local_setup.yml).
   "profile": true,
 
-  # pytorch profiler options
+  # Profiling window, in training iterations: nsys captures iterations 10 to 12,
+  # and the pytorch profiler records 10 and 11 (after a warmup step at 9)
   "profile_step_start": 10,
   "profile_step_stop": 12,
-
-  # pytorch memory profiler options
-  "memory_profiling": true,
-  "memory_profiling_path": tensorboard,
-
-
-  # All trace files (pytorch, nsys, tensorboard, etc) will be written here
-  "tensorboard_dir": "tensorboard",
 }

@@ -1,0 +1,15 @@
+# Sample memory profiling config: PyTorch CUDA memory snapshots.
+# For timing profiles, use prof.yml instead. See README-PROFILING.md.
+{
+  # Record CUDA allocations from before the model is built, and save a snapshot
+  # of rank 0's GPU at the end of each training step in the profiling window
+  "memory_profiling": true,
+
+  # Snapshots are saved as memory_snapshots/mem_snapshot_iter_<iteration>.pickle
+  "memory_profiling_path": "memory_snapshots",
+
+  # Profiling window, in training iterations. The first step can allocate more
+  # than later ones (e.g. optimizer states), so look at steps 1 and 2
+  "profile_step_start": 1,
+  "profile_step_stop": 2,
+}
