@@ -1670,6 +1670,30 @@ class NeoXArgs(*BASE_CLASSES):
             if not valid:
                 raise ValueError(f"{name} is out of range: {getattr(self, name)}")
 
+        # profiling: fail here rather than at profile_step_start
+        if self.memory_profiling and self.memory_profiling_path is None:
+            raise ValueError(
+                "`memory_profiling` needs `memory_profiling_path`, the directory "
+                "that the memory snapshots are saved to."
+            )
+        if self.profile and self.tensorboard_dir is None:
+            raise ValueError(
+                "`profile` needs `tensorboard_dir`, the directory that the "
+                "PyTorch profiler traces are saved to."
+            )
+        if self.profile and self.profile_step_stop <= self.profile_step_start:
+            raise ValueError(
+                "`profile` needs `profile_step_stop` "
+                f"({self.profile_step_stop}) to be greater than "
+                f"`profile_step_start` ({self.profile_step_start})."
+            )
+        if self.memory_profiling and self.profile_step_stop < self.profile_step_start:
+            raise ValueError(
+                "`memory_profiling` needs `profile_step_stop` "
+                f"({self.profile_step_stop}) to be at least "
+                f"`profile_step_start` ({self.profile_step_start})."
+            )
+
         if self.attn_softmax_clipping:
             if self.attn_softmax_clipping_zeta < 1.0:
                 raise ValueError(

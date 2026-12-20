@@ -991,18 +991,22 @@ class NeoXArgsLogging(NeoXArgsTemplate):
     ### BEGIN PROFILING ARGS
     memory_profiling: bool = False
     """
-    Whether to take a memory snapshot of the model. Useful for debugging memory issues.
+    Whether to record CUDA memory allocations and save PyTorch memory snapshots. Useful for debugging memory issues.
+    Recording starts before the model is built. At the end of each training step from profile_step_start to
+    profile_step_stop, rank 0 saves a snapshot of its GPU to memory_profiling_path/mem_snapshot_iter_<iteration>.pickle,
+    and recording stops after profile_step_stop. View snapshots at https://pytorch.org/memory_viz.
+    See README-PROFILING.md.
     """
 
     memory_profiling_path: str = None
     """
-    Path to save memory snapshot to.
+    Directory to save memory snapshots to. Required with memory_profiling.
     """
 
     profile: bool = False
     """
-    Enable nsys and pytorch profiling. When using this option with nsys,
-    nsys options should be directly specified in commandline.
+    Enable nsys and pytorch profiling. PyTorch profiler traces are saved to tensorboard_dir.
+    When using this option with nsys, nsys options should be directly specified in commandline.
     An example nsys commandline is
     ```
     nsys profile -s none -t nvtx,cuda -o <path/to/output_file>
@@ -1014,12 +1018,13 @@ class NeoXArgsLogging(NeoXArgsTemplate):
 
     profile_step_start: int = 10
     """
-    Step to start profiling at.
+    Step to start profiling at. Used by profile (nsys and pytorch profiling) and memory_profiling.
     """
 
     profile_step_stop: int = 12
     """
-    Step to stop profiling at.
+    Step to stop profiling at. Used by profile (nsys and pytorch profiling) and memory_profiling.
+    With profile, it must be greater than profile_step_start.
     """
     ### END PROFILING ARGS ###
 

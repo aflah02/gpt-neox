@@ -564,8 +564,12 @@ def forward_step(
             return eval_batch_result
         return eval_batch_result, {}
 
+    # NVTX ranges are for Nsight Systems (`profile`), in the same steps as the
+    # ranges in train_step. Decided once here, so every push has its pop.
+    use_nvtx = neox_args.profile and in_profile_window(neox_args)
+
     # Get the batch.
-    if neox_args.memory_profiling and neox_args.iteration:
+    if use_nvtx:
         torch.cuda.nvtx.range_push(f"Get batch")
     if timers is not None:
         timers("batch generator").start()
@@ -604,10 +608,10 @@ def forward_step(
 
     if timers is not None:
         timers("batch generator").stop()
-    if neox_args.memory_profiling:
+    if use_nvtx:
         torch.cuda.nvtx.range_pop()
 
-    if neox_args.memory_profiling:
+    if use_nvtx:
         torch.cuda.nvtx.range_push(f"Forward pass")
     metrics = {}
     if neox_args.train_impl == "normal":
@@ -888,7 +892,7 @@ def forward_step(
             loss = -(rewards * per_token_logp)
             loss = (loss * loss_mask).sum(-1) / loss_mask_sum
             loss = loss.mean()
-    if neox_args.memory_profiling:
+    if use_nvtx:
         torch.cuda.nvtx.range_pop()
     if return_logits:
         return loss, outputs, metrics
@@ -1290,13 +1294,6 @@ def train_step(
             neox_args=neox_args, timers=timers, model=model, data_iterator=data_iterator
         )
         reduce_metrics = reduced_loss
-        if (
-            neox_args.memory_profiling
-            and neox_args.iteration >= neox_args.profile_step_start
-            and neox_args.iteration <= neox_args.profile_step_stop
-            and torch.distributed.get_rank() == 0
-        ):
-            save_snapshot(neox_args)
     else:
         losses = []
         metric_dicts = defaultdict(list)
@@ -1357,13 +1354,6 @@ def train_step(
                 and neox_args.iteration <= neox_args.profile_step_stop
             ):
                 torch.cuda.nvtx.range_pop()
-            if (
-                neox_args.profile
-                and neox_args.iteration >= neox_args.profile_step_start
-                and neox_args.iteration <= neox_args.profile_step_stop
-                and torch.distributed.get_rank() == 0
-            ):
-                save_snapshot(neox_args)
         # reduces metrics across machines for logging
         reduce_metrics = {
             key: reduce_losses(metric_dicts[key]).mean() for key in metric_dicts.keys()
@@ -1371,6 +1361,13 @@ def train_step(
         # With z_loss, lm_loss holds the cross entropy alone
         loss_name = "lm_loss_with_z_loss" if "z_loss" in reduce_metrics else "lm_loss"
         reduce_metrics[loss_name] = reduce_losses(losses).mean()
+
+    # One snapshot per training step (after all micro-batches), on rank 0
+    if neox_args.memory_profiling and in_profile_window(neox_args):
+        if torch.distributed.get_rank() == 0:
+            save_snapshot(neox_args)
+        if neox_args.iteration == neox_args.profile_step_stop:
+            stop_memory_history()
 
     if neox_args.precision == "fp16" and model.optimizer.overflow:
         skipped_iter = 1
@@ -1488,6 +1485,15 @@ def train(
     # extra_eval_iters can include 0 to evaluate the untrained model
     if neox_args.do_valid and iteration == 0 and is_eval_iter(neox_args, iteration):
         evaluate_valid(iteration)
+
+    if neox_args.memory_profiling and iteration > neox_args.profile_step_stop:
+        # e.g. resumed from a checkpoint past the window: no snapshot will be saved
+        print_rank_0(
+            f"WARNING: memory_profiling is on, but training starts at iteration "
+            f"{iteration}, after profile_step_stop ({neox_args.profile_step_stop}), "
+            f"so no memory snapshot will be saved."
+        )
+        stop_memory_history()
 
     if neox_args.profile:
         schedule = torch.profiler.schedule(
@@ -1824,13 +1830,40 @@ def evaluate_and_print_results(
     )
 
 
+def in_profile_window(neox_args):
+    """Whether the current iteration is in [profile_step_start, profile_step_stop]."""
+    return (
+        neox_args.iteration is not None
+        and neox_args.profile_step_start
+        <= neox_args.iteration
+        <= neox_args.profile_step_stop
+    )
+
+
+def stop_memory_history():
+    """Stop recording CUDA allocations for memory_profiling.
+
+    Recording adds a stack trace to every allocation and free, so it is
+    turned off once the last snapshot has been saved.
+    """
+    torch.cuda.memory._record_memory_history(False)
+
+
 def save_snapshot(neox_args):
+    """Save a CUDA memory snapshot of this rank's GPU for the current iteration."""
     assert (
         neox_args.memory_profiling_path is not None
     ), "Must pass memory_profiling_path config arg to use profiling"
     snapshot = torch.cuda.memory._snapshot()
-    snapshot_path = os.path.join(neox_args.memory_profiling_path)
-    if not os.path.exists(snapshot_path):
-        os.makedirs(snapshot_path)
-    with open(os.path.join(snapshot_path, "mem_snapshot.pickle"), "wb") as f:
+    os.makedirs(neox_args.memory_profiling_path, exist_ok=True)
+    snapshot_file = os.path.join(
+        neox_args.memory_profiling_path,
+        f"mem_snapshot_iter_{neox_args.iteration}.pickle",
+    )
+    with open(snapshot_file, "wb") as f:
         dump(snapshot, f)
+    print(
+        f"Saved CUDA memory snapshot for iteration {neox_args.iteration} "
+        f"to {snapshot_file}",
+        flush=True,
+    )
