@@ -166,6 +166,29 @@ Available optimizer types are:
 - `"madgrad_wd"`: MADGRAD or [A Momentumized, Adaptive, Dual Averaged Gradient Method for Stochastic
     Optimizer] weight decay has been implemented AdamW style instead of the original madgrad Adam style. https://arxiv.org/abs/2101.11075
 
+### QK-Clip for standard attention
+
+To enable [QK-Clip from Kimi K2](https://arxiv.org/abs/2507.20534) with the
+configured optimizer, add these top-level YAML settings. The paper uses a
+threshold of 100. Omit `qk_clip_threshold` to leave clipping disabled.
+
+```yaml
+attention_config: [[["global"], "all"]]
+qk_clip_threshold: 100.0
+```
+
+For each head, NeoX tracks the largest unmasked pre-softmax logit across
+microbatches and data-parallel replicas. After a successful optimizer step,
+if that maximum exceeds the threshold, NeoX multiplies the head's query and
+key weights and biases by `sqrt(threshold / maximum)`. Values, other heads
+and optimizer moments stay unchanged. The current forward and backward
+passes use the original logits.
+
+Use standard multi-head attention with one KV head per query head, QK
+normalization disabled and ZeRO stage 0, 1 or 2. FlashAttention and Transformer
+Engine MHA do not expose the logits needed here. With BF16 or ZeRO, clipping
+gathers the FP32 master parameters only for layers that exceed the threshold.
+
 ### ZeRO Optimization:
 
 ```yaml

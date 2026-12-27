@@ -193,6 +193,15 @@ class NeoXArgsModel(NeoXArgsTemplate):
     Use the fused RMS norm kernel when `norm`, `qk_norm` or `v_norm` is `rmsnorm`.
     """
 
+    qk_clip_threshold: float = None
+    """
+    Enable per-head QK-Clip by setting a positive, finite attention logit
+    threshold (e.g. 100.0 in https://arxiv.org/abs/2507.20534). After each
+    successful optimizer step, rescale Q and K projections whose maximum
+    unmasked logit exceeded the threshold. Requires standard global multi-head
+    attention without QK normalization and ZeRO stage 0, 1 or 2.
+    """
+
     use_qk_norm: bool = False
     """
     Use QK Normalization

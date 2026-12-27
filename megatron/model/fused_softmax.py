@@ -111,6 +111,7 @@ class FusedScaleMaskSoftmax(nn.Module):
         soft_clip: apply the soft_clip transform to the softmax output.
         soft_clip_zeta: upper stretch bound for soft_clip.
         soft_clip_gamma: lower stretch bound for soft_clip.
+        track_max_logits: accumulate per-head pre-softmax maxima for QK-Clip.
 
     """
 
@@ -125,6 +126,7 @@ class FusedScaleMaskSoftmax(nn.Module):
         soft_clip=False,
         soft_clip_zeta=None,
         soft_clip_gamma=None,
+        track_max_logits=False,
     ):
         super().__init__()
         self.input_in_fp16 = input_in_fp16
@@ -150,6 +152,8 @@ class FusedScaleMaskSoftmax(nn.Module):
         self.soft_clip = soft_clip
         self.soft_clip_zeta = soft_clip_zeta
         self.soft_clip_gamma = soft_clip_gamma
+        self.track_max_logits = track_max_logits
+        self.max_logits = None
 
         if self.soft_clip and (
             self.soft_clip_zeta is None or self.soft_clip_gamma is None
@@ -201,9 +205,27 @@ class FusedScaleMaskSoftmax(nn.Module):
                         return True
         return False
 
+    @torch.no_grad()
+    def _record_max_logits(self, scores, scale=None):
+        # Reduce over samples and token pairs, keeping the local head axis.
+        # Max is idempotent when activation checkpointing replays a forward.
+        maxima = scores.amax(dim=(0, 2, 3)).float()
+        if scale is not None:
+            maxima.mul_(scale)
+        if self.max_logits is not None:
+            maxima = torch.maximum(self.max_logits, maxima)
+        self.max_logits = maxima
+
     def forward_fused_softmax(self, input, mask):
         b, np, sq, sk = input.size()
         scale = self.scale if self.scale is not None else 1.0
+        if self.track_max_logits and self.training:
+            # The kernels only expose probabilities. Mirror their mask and
+            # apply the positive softmax scale after reducing in input dtype.
+            if self.upper_triang_mask_fusion:
+                mask = torch.ones_like(input[0, 0], dtype=torch.bool).triu_(1)
+            self._record_max_logits(input.detach().masked_fill(mask, -torch.inf), scale)
+
         if self.upper_triang_mask_fusion:
             assert sq == sk, "causal mask is only for self attention"
 
@@ -222,6 +244,8 @@ class FusedScaleMaskSoftmax(nn.Module):
         if self.scale is not None:
             input = input * self.scale
         mask_output = self.mask_func(input, mask) if mask is not None else input
+        if self.track_max_logits and self.training:
+            self._record_max_logits(mask_output)
         probs = torch.nn.Softmax(dim=-1)(mask_output)
 
         if self.input_in_float16 and self.softmax_in_fp32:

@@ -747,6 +747,7 @@ class ParallelSelfAttention(nn.Module):
                 soft_clip=neox_args.attn_softmax_clipping,
                 soft_clip_zeta=neox_args.attn_softmax_clipping_zeta,
                 soft_clip_gamma=neox_args.attn_softmax_clipping_gamma,
+                track_max_logits=neox_args.qk_clip_threshold is not None,
             )
 
         # Dropout. Note that for a single iteration, this layer will generate

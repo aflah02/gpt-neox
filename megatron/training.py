@@ -47,6 +47,7 @@ from megatron.model import (
     mark_norms_for_sequence_parallel_grad_sync,
 )
 from megatron.model.parameterization import get_param_groups
+from megatron.model.qk_clip import apply_qk_clip
 from megatron.mpu.mappings import gather_from_model_parallel_region
 from megatron.checkpointing import load_checkpoint, save_checkpoint
 from megatron.data.data_utils import (
@@ -1371,6 +1372,15 @@ def train_step(
         # With z_loss, lm_loss holds the cross entropy alone
         loss_name = "lm_loss_with_z_loss" if "z_loss" in reduce_metrics else "lm_loss"
         reduce_metrics[loss_name] = reduce_losses(losses).mean()
+
+    # Both schedules have now finished one gradient accumulation window.
+    if neox_args.qk_clip_threshold is not None:
+        apply_qk_clip(
+            model.module,
+            model.optimizer,
+            neox_args.qk_clip_threshold,
+            step_applied=model.was_step_applied(),
+        )
 
     if neox_args.precision == "fp16" and model.optimizer.overflow:
         skipped_iter = 1

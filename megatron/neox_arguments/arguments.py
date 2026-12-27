@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 import json
 import logging
+import math
 import copy
 import torch
 import argparse
@@ -1471,6 +1472,8 @@ class NeoXArgs(*BASE_CLASSES):
             assert (
                 item in ATTENTION_TYPE_CHOICES
             ), f"Attention type {item} not recognized"
+        if self.qk_clip_threshold is not None:
+            self._validate_qk_clip()
         if "gmlp" in self.attention_config or "amlp" in self.attention_config:
             assert (
                 not self.partition_activations
@@ -1608,6 +1611,35 @@ class NeoXArgs(*BASE_CLASSES):
                 else:
                     defined_properties[item] = source_class.__name__
         return True
+
+    def _validate_qk_clip(self):
+        threshold = self.qk_clip_threshold
+        if (
+            type(threshold) not in (int, float)
+            or not math.isfinite(threshold)
+            or threshold <= 0
+        ):
+            raise ValueError("`qk_clip_threshold` must be positive and finite.")
+        if (
+            set(self.attention_config) != {"global"}
+            or self.te_mha
+            or self.te_fp8_mha
+            or self.num_kv_heads not in (None, self.num_attention_heads)
+        ):
+            raise ValueError(
+                "`qk_clip_threshold` requires standard global multi-head attention "
+                "with one key per query head (no Flash, Transformer Engine MHA or GQA/MQA)."
+            )
+        if self.use_qk_norm:
+            raise ValueError(
+                "`qk_clip_threshold` is incompatible with `use_qk_norm` "
+                "because normalization cancels projection rescaling."
+            )
+        if self.zero_stage == 3:
+            raise ValueError(
+                "`qk_clip_threshold` requires unpartitioned model weights "
+                "(ZeRO stage 0, 1 or 2)."
+            )
 
     def _validate_parameterization(self):
         name = self.parameterization
