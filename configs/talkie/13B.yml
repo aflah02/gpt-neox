@@ -5,10 +5,9 @@
 # Talkie doesn't publish its training settings or initialization, so this
 # config covers the architecture only.
 #
-# Requires these args, which NeoX doesn't have yet: use_embedding_norm,
-# use_query_head_gain, learnable_residual_branch_multiplier, use_embedding_skip
-# and embedding_skip_init, plus learnable_output_logit_scale (builds on
-# output_logit_scale, #1542).
+# Requires these args, which NeoX doesn't have yet: embedding_norm,
+# use_query_head_gain, learnable_residual_branch_multiplier, the embedding_skip
+# args, and learnable_output_logit_scale (builds on output_logit_scale, #1542).
 
 {
   "pipe_parallel_size": 1,
@@ -41,7 +40,7 @@
   "attention_config": [[["flash"], 40]],
 
   # The token embeddings are normalized before the first layer
-  "use_embedding_norm": true,
+  "embedding_norm": "non_parametric_rmsnorm",
 
   # Weightless per-head RMSNorm on Q and K. Talkie applies it after RoPE; NeoX
   # applies it before, which is equivalent since RoPE preserves each head's norm.
@@ -53,12 +52,13 @@
   # The attention and MLP outputs of each layer are scaled by learned scalars,
   # initialized to (2 * num_layers) ** -0.5
   "residual_branch_multiplier": 0.11180339887498948,
-  "learnable_residual_branch_multiplier": true,
+  "learnable_residual_branch_multiplier": "all",
 
   # Each layer ends by adding the normalized token embeddings, scaled by a
   # learned scalar per layer that starts at 0
   "use_embedding_skip": true,
   "embedding_skip_init": 0.0,
+  "embedding_skip_placement": "after_block",
 
   # A learned scalar scales the LM head (initialized to 1). Talkie applies it to
   # the output weight, which scales the logits the same way.
