@@ -1,0 +1,82 @@
+# Based on https://github.com/talkie-lm/talkie/blob/35317ba3a84861a84c84065bd73faf88ad19329c/src/talkie/model.py
+#
+# talkie-1930-13b and talkie-web-13b share this architecture and differ only in
+# their pretraining data (260B tokens of pre-1931 English text vs. FineWeb).
+# Talkie doesn't publish its training settings or initialization, so this
+# config covers the architecture only.
+#
+# Requires these args, which NeoX doesn't have yet: use_embedding_norm,
+# use_query_head_gain, learnable_residual_branch_multiplier, use_embedding_skip
+# and embedding_skip_init, plus learnable_output_logit_scale (builds on
+# output_logit_scale, #1542).
+
+{
+  "pipe_parallel_size": 1,
+  # model_parallel_size must evenly divide num_attention_heads (40)
+  "model_parallel_size": 1,
+  # The Talkie tokenizer has 65,536 tokens, so the default padding adds no rows
+  # for power-of-two model_parallel_size up to 512. 5, 10, 20 and 40 pad the vocab
+  # to 65,920 or 66,560 rows.
+  "make_vocab_size_divisible_by": 128,
+
+  # model settings
+  "num_layers": 40,
+  "hidden_size": 5120,
+  "intermediate_size": 41088, # 13696*3 as 3x needed for swiglu with neox
+  "num_attention_heads": 40, # head_dim 128, no GQA
+  # Talkie doesn't publish its pretraining sequence length; its reference code
+  # builds RoPE tables for 4,096 positions.
+  "seq_length": 4096,
+  "max_position_embeddings": 4096,
+  "pos_emb": "rotary",
+  "rotary_pct": 1,
+  "rotary_emb_base": 1000000,
+  "no_weight_tying": true,
+  "gpt_j_residual": false,
+  "output_layer_parallelism": "column",
+  # Every norm is a weightless RMSNorm (torch's F.rms_norm with no weight and its
+  # default eps, float32 machine epsilon)
+  "norm": "non_parametric_rmsnorm",
+  "rms_norm_epsilon": 1.1920929e-07,
+  "attention_config": [[["flash"], 40]],
+
+  # The token embeddings are normalized before the first layer
+  "use_embedding_norm": true,
+
+  # Weightless per-head RMSNorm on Q and K. Talkie applies it after RoPE; NeoX
+  # applies it before, which is equivalent since RoPE preserves each head's norm.
+  "use_qk_norm": true,
+  "qk_norm_type": "per_head",
+  # A learned scalar per head scales the normalized queries (initialized to 1)
+  "use_query_head_gain": true,
+
+  # The attention and MLP outputs of each layer are scaled by learned scalars,
+  # initialized to (2 * num_layers) ** -0.5
+  "residual_branch_multiplier": 0.11180339887498948,
+  "learnable_residual_branch_multiplier": true,
+
+  # Each layer ends by adding the normalized token embeddings, scaled by a
+  # learned scalar per layer that starts at 0
+  "use_embedding_skip": true,
+  "embedding_skip_init": 0.0,
+
+  # A learned scalar scales the LM head (initialized to 1). Talkie applies it to
+  # the output weight, which scales the logits the same way.
+  "learnable_output_logit_scale": true,
+
+  "scaled_upper_triang_masked_softmax_fusion": true,
+  "bias_gelu_fusion": false,
+  "use_bias_in_norms": false,
+  "use_bias_in_attn_linear": false,
+  "use_bias_in_mlp": false,
+  "activation": "swiglu",
+  "mlp_multiple_of": 128,
+
+  # Talkie ships its tokenizer as a tiktoken BPE file (vocab.txt) and builds the
+  # encoding (its pre-tokenizer regex and <|endoftext|> as token 65,535) in its
+  # reference code. NeoX's TiktokenTokenizer only loads tiktoken's built-in
+  # encodings, so convert it to an HF tokenizer.json.
+  "tokenizer_type": "HFTokenizer",
+  "tokenizer_eod_token": "<|endoftext|>", # Talkie's end-of-document token; change it if you use a different tokenizer
+  # "vocab-file": "/path/to/talkie/tokenizer.json",
+}
