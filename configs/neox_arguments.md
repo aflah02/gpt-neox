@@ -1026,12 +1026,21 @@ Model Arguments
 
 Optimizer Arguments
 
-- **optimizer_type**: typing.Literal['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion']
+- **optimizer_type**: typing.Literal['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion', 'muon']
 
     Default = adam
 
-    Type of optimizer to use. Choose from ['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion']
+    Type of optimizer to use. Choose from ['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion', 'muon']
     NOTE: sgd will use MuSGD from Mup. Mup must be enabled for this optimizer.
+    'muon' is Muon ported from NVIDIA's Emerging-Optimizers and Megatron-LM. The 2D linear
+    weights, except the embedding and output layer, take the Muon step; the other
+    parameters take an AdamW step at the same lr and weight decay. Its optimizer params
+    follow Megatron's defaults: lr, momentum (0.95), nesterov (false), betas and eps (for
+    AdamW; 0.9, 0.999 and 1e-8), split_qkv (true), fp32_matmul_prec ("medium"),
+    coefficient_type ("quintic"), num_ns_steps (5), scale_mode ("spectral"),
+    extra_scale_factor (1.0), tp_mode ("duplicated", or "distributed" or "blockwise")
+    and dp_bucket_size. It needs parameterization: sp, fp32 or bf16, and ZeRO stage 0-2
+    without offload, and it doesn't support MoE or Transformer Engine layers.
 
 - **use_bnb_optimizer**: bool
 
@@ -2021,8 +2030,8 @@ Training Arguments
 
 ## NeoXArgsDeepspeedConfig
 
-Arguments forwarded to the DeepSpeed configuration. The mixed-precision schemas
-match the EleutherAI DeeperSpeed revision pinned by this repository.
+Arguments forwarded to the DeepSpeed configuration. The mixed-precision
+schemas match the EleutherAI DeeperSpeed revision pinned by this repository.
 
 - **deepspeed**: bool
 

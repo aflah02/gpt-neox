@@ -1673,6 +1673,37 @@ class NeoXArgs(*BASE_CLASSES):
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
+    def _validate_muon(self):
+        """Muon rebuilds matrices from DeepSpeed's flat partitions and knows only the
+        layouts that megatron.model.utils.mark_muon_params marks. Parameterizations
+        other than sp already reject optimizers other than adam and lion."""
+        if self.precision not in (None, "fp32", "bfloat16"):
+            raise ValueError("optimizer type muon supports fp32 and bfloat16 only")
+        zero = self.zero_optimization or {}
+        if zero.get("stage", 0) > 2:
+            raise ValueError("optimizer type muon supports ZeRO stages 0-2")
+        offload = zero.get("offload_optimizer") or {}
+        if zero.get("cpu_offload") or offload.get("device", "none") != "none":
+            raise ValueError("optimizer type muon doesn't support ZeRO offload")
+        if self.moe_num_experts > 1:
+            raise ValueError("optimizer type muon doesn't support MoE")
+        te_flags = [
+            name
+            for name in (
+                "te_columnparallel",
+                "te_rowparallel",
+                "te_layernorm_mlp",
+                "te_mha",
+                "te_fp8_mha",
+            )
+            if getattr(self, name)
+        ]
+        if te_flags:
+            raise ValueError(
+                "optimizer type muon doesn't support Transformer Engine layers: "
+                + ", ".join(te_flags)
+            )
+
     def validate_values(self):
         # the current codebase assumes running with deepspeed only
         if not self.deepspeed:
@@ -1748,6 +1779,8 @@ class NeoXArgs(*BASE_CLASSES):
 
         if self.parameterization != "sp":
             self._validate_parameterization()
+        if self.optimizer_type.lower() == "muon":
+            self._validate_muon()
 
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:

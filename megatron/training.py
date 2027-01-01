@@ -1075,6 +1075,22 @@ def get_optimizer(model, neox_args, dummy=False):
             weight_decay=neox_args.weight_decay,
             **neox_args.optimizer["params"],
         )
+    elif neox_args.optimizer_type.lower() == "muon":
+        from .muon import Muon
+        from .model.utils import mark_muon_params
+
+        mark_muon_params(model)
+        if neox_args.zero_optimization["stage"] != 0:
+            neox_args.deepspeed_extra_args = {
+                **(neox_args.deepspeed_extra_args or {}),
+                "zero_allow_untested_optimizer": True,
+            }
+        optimizer = Muon(
+            param_groups,
+            weight_decay=neox_args.weight_decay,
+            tensor_parallel_group=mpu.get_model_parallel_group(),
+            **neox_args.optimizer["params"],
+        )
     elif neox_args.optimizer_type.lower() == "sgd":
         optimizer = torch.optim.SGD(
             param_groups,

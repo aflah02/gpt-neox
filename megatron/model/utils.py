@@ -96,6 +96,57 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
     return weight_decay_params, no_weight_decay_params
 
 
+def mark_muon_params(module: Any):
+    """Set use_muon on the matrices Muon optimizes, and qkv_split_shapes on fused QKV.
+
+    As in Megatron-LM, every 2D linear weight uses Muon except the embedding and the
+    output layer; the rest (embeddings, output layer, norms, biases) use AdamW. The gated
+    MLP's fused first layer is one matrix, as Megatron's fc1 is. qkv_split_shapes follows
+    Megatron: this rank's rows are groups of sum(qkv_split_shapes) rows, split into Q, K
+    and V, which NeoX stores as [head, (Q, K, V), head_dim] rows without GQA and as
+    [Q; K; V] with it.
+    """
+    from megatron.model.transformer import ParallelLinear, ParallelSelfAttention
+    from megatron.model.word_embeddings import Embedding, SoftEmbedding
+
+    excluded_types = (
+        Embedding,
+        SoftEmbedding,
+        mpu.VocabParallelEmbedding,
+        torch.nn.Embedding,
+        ParallelLinear,
+    )
+    linear_types = (mpu.ColumnParallelLinear, mpu.RowParallelLinear, torch.nn.Linear)
+    excluded = {
+        id(p)
+        for m in module.modules()
+        if isinstance(m, excluded_types)
+        for p in m.parameters()
+    }
+    for m in module.modules():
+        if not isinstance(m, linear_types) or id(m.weight) in excluded:
+            continue
+        if m.weight.requires_grad and m.weight.dim() == 2:
+            m.weight.use_muon = True
+
+    for m in module.modules():
+        if not isinstance(m, ParallelSelfAttention):
+            continue
+        weight = m.query_key_value.weight
+        if not getattr(weight, "use_muon", False):
+            continue
+        head_dim = m.hidden_size_per_attention_head
+        if m.gqa:
+            weight.qkv_split_shapes = (
+                m.num_attention_heads_per_partition * head_dim,
+                m.num_kv_heads_per_partition * head_dim,
+                m.num_kv_heads_per_partition * head_dim,
+            )
+        else:
+            weight.qkv_split_shapes = (head_dim, head_dim, head_dim)
+        assert weight.shape[0] % sum(weight.qkv_split_shapes) == 0
+
+
 def exists(x):
     return x is not None
 
