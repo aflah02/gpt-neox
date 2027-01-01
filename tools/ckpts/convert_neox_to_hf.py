@@ -321,6 +321,11 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
             f"'{architecture}' export: its HF model class uses the same bias "
             "setting for the Q/K/V and attention output projections."
         )
+    if get_key(neox_config, "multi_latent_attention", False):
+        raise NotImplementedError(
+            f"multi_latent_attention=True is not supported by the '{architecture}' "
+            "export: its HF model class has no multi-latent attention."
+        )
     if get_key(neox_config, "use_v_norm", False):
         raise NotImplementedError(
             f"use_v_norm=True is not supported by the '{architecture}' export: "

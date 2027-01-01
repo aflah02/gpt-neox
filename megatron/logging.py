@@ -80,18 +80,51 @@ def human_readable_flops(num) -> str:
     return "%.1f%s" % (num, "Yi")
 
 
+def _mla_flops_factors(neox_args):
+    """Multi-latent attention's (projection, attention) widths in the units of
+    _transformer_flops_per_iteration: the Q/K/V/output projection FLOPs per token are
+    4 * hidden_size**2 * projection, and the score and value FLOPs per token are
+    4 * hidden_size * seq_length * attention. The projections are counted as in
+    Megatron-core's mla_projection_flops_per_token, latent norms included."""
+    hidden_size = neox_args.hidden_size
+    num_heads = neox_args.num_attention_heads
+    q_lora_rank = neox_args.q_lora_rank
+    kv_lora_rank = neox_args.kv_lora_rank
+    q_head_dim = neox_args.qk_head_dim + neox_args.qk_pos_emb_head_dim
+    v_head_dim = neox_args.v_head_dim
+    if q_lora_rank is None:
+        q_term = hidden_size * num_heads * q_head_dim
+    else:
+        q_term = q_lora_rank * (hidden_size + num_heads * q_head_dim + 1)
+    projection_flops = 2 * (
+        q_term
+        + kv_lora_rank
+        * (hidden_size + num_heads * (neox_args.qk_head_dim + v_head_dim) + 1)
+        + hidden_size * neox_args.qk_pos_emb_head_dim
+        + num_heads * v_head_dim * hidden_size
+    )
+    # Q @ K^T and attention @ V: 2 * seq_length * num_heads * (q_head_dim + v_head_dim)
+    attention = num_heads * (q_head_dim + v_head_dim) / (2 * hidden_size)
+    return projection_flops / (4 * hidden_size**2), attention
+
+
 def _transformer_flops_per_iteration(neox_args, pass_factor):
     """Megatron's dense-transformer FLOPs estimate, with query width
-    num_attention_heads * head_dim and key/value width num_kv_heads * head_dim."""
+    num_attention_heads * head_dim and key/value width num_kv_heads * head_dim, or
+    multi-latent attention's projections and head widths."""
     vocab_size = neox_args.padded_vocab_size
     batch_size = neox_args.train_batch_size
     seq_len = neox_args.seq_length
     hidden_size = neox_args.hidden_size
     num_layers = neox_args.num_layers
     num_heads = neox_args.num_attention_heads
-    head_dim = neox_args.head_dim or hidden_size // num_heads
-    q = num_heads * head_dim / hidden_size
-    kv = (neox_args.num_kv_heads or num_heads) * head_dim / hidden_size
+    if neox_args.multi_latent_attention:
+        projection, attention = _mla_flops_factors(neox_args)
+    else:
+        head_dim = neox_args.head_dim or hidden_size // num_heads
+        q = num_heads * head_dim / hidden_size
+        kv = (neox_args.num_kv_heads or num_heads) * head_dim / hidden_size
+        projection, attention = q + kv, q
     return (
         24
         * pass_factor
@@ -100,8 +133,8 @@ def _transformer_flops_per_iteration(neox_args, pass_factor):
         * num_layers
         * (hidden_size**2)
         * (
-            (q + kv + 4.0) / 6.0
-            + (seq_len / (6.0 * hidden_size)) * q
+            (projection + 4.0) / 6.0
+            + (seq_len / (6.0 * hidden_size)) * attention
             + (vocab_size / (16.0 * num_layers * hidden_size))
         )
     )

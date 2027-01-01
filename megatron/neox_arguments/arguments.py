@@ -359,6 +359,96 @@ def _validate_v_norm_args(
         )
 
 
+def _validate_mla_args(
+    multi_latent_attention,
+    q_lora_rank,
+    kv_lora_rank,
+    qk_head_dim,
+    qk_pos_emb_head_dim,
+    v_head_dim,
+    num_attention_heads,
+    num_kv_heads,
+    head_dim,
+    model_parallel_size,
+    pos_emb,
+    rotary_pct,
+    rotary_proportional,
+    rope_fusion,
+    use_qk_norm,
+    use_v_norm,
+    use_bias_in_attn_linear,
+    te_mha=False,
+):
+    """Validate multi-latent attention options before model construction."""
+    if not multi_latent_attention:
+        return
+
+    for name, value in (
+        ("kv_lora_rank", kv_lora_rank),
+        ("qk_head_dim", qk_head_dim),
+        ("qk_pos_emb_head_dim", qk_pos_emb_head_dim),
+        ("v_head_dim", v_head_dim),
+    ):
+        if value is None or value <= 0:
+            raise ValueError(
+                f"multi_latent_attention requires {name} > 0, got {value}."
+            )
+    if q_lora_rank is not None and q_lora_rank <= 0:
+        raise ValueError(
+            f"q_lora_rank must be greater than zero or None, got {q_lora_rank}."
+        )
+    if qk_pos_emb_head_dim % 2:
+        raise ValueError(
+            f"qk_pos_emb_head_dim must be even for rotary embeddings, got {qk_pos_emb_head_dim}."
+        )
+
+    if head_dim is not None:
+        raise ValueError(
+            "head_dim is not used by multi_latent_attention: set qk_head_dim, "
+            "qk_pos_emb_head_dim and v_head_dim instead."
+        )
+    if num_kv_heads is not None and num_kv_heads != num_attention_heads:
+        raise ValueError(
+            "multi_latent_attention does not support num_kv_heads (GQA/MQA): every head "
+            "gets its own keys and values from the shared latent."
+        )
+    if te_mha:
+        raise ValueError(
+            "multi_latent_attention is not supported with `te_mha`/`te_fp8_mha`."
+        )
+    if use_qk_norm or use_v_norm:
+        raise ValueError(
+            "multi_latent_attention does not support use_qk_norm or use_v_norm: it "
+            "normalizes the query and key/value latents itself."
+        )
+    if use_bias_in_attn_linear != "none":
+        raise ValueError(
+            "multi_latent_attention requires use_bias_in_attn_linear='none': its "
+            "query and key/value projections have no biases."
+        )
+
+    if pos_emb != "rotary":
+        raise ValueError("multi_latent_attention requires pos_emb: rotary.")
+    if rotary_pct != 1 or rotary_proportional:
+        raise ValueError(
+            "multi_latent_attention rotates all qk_pos_emb_head_dim dimensions, so it "
+            "requires rotary_pct: 1 and rotary_proportional: false."
+        )
+    if rope_fusion:
+        raise ValueError("rope_fusion is not supported with multi_latent_attention.")
+
+    # The down projections are column-parallel and their outputs are gathered.
+    for name, width in (
+        ("q_lora_rank", q_lora_rank),
+        ("kv_lora_rank + qk_pos_emb_head_dim", kv_lora_rank + qk_pos_emb_head_dim),
+    ):
+        if width is not None and width % model_parallel_size:
+            raise ValueError(
+                f"multi_latent_attention requires {name} ({width}) to be divisible by "
+                f"model_parallel_size ({model_parallel_size})."
+            )
+
+
 DEFAULT_WEIGHT_DECAY_EXCLUSIONS = ("norms", "biases")
 WEIGHT_DECAY_EXCLUDE_GROUPS = (
     *DEFAULT_WEIGHT_DECAY_EXCLUSIONS,
@@ -1733,6 +1823,7 @@ class NeoXArgs(*BASE_CLASSES):
         # Checks.
         if (
             self.head_dim is None
+            and not self.multi_latent_attention
             and self.hidden_size % self.num_attention_heads != 0
             and "mamba" not in self.attention_config
         ):
@@ -1790,6 +1881,27 @@ class NeoXArgs(*BASE_CLASSES):
             norm=self.norm,
             layernorm_fusion=self.layernorm_fusion,
             rmsnorm_fusion=self.rmsnorm_fusion,
+            te_mha=self.te_mha or self.te_fp8_mha,
+        )
+
+        _validate_mla_args(
+            multi_latent_attention=self.multi_latent_attention,
+            q_lora_rank=self.q_lora_rank,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_head_dim=self.qk_head_dim,
+            qk_pos_emb_head_dim=self.qk_pos_emb_head_dim,
+            v_head_dim=self.v_head_dim,
+            num_attention_heads=self.num_attention_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            model_parallel_size=self.model_parallel_size,
+            pos_emb=self.pos_emb,
+            rotary_pct=self.rotary_pct,
+            rotary_proportional=self.rotary_proportional,
+            rope_fusion=self.rope_fusion,
+            use_qk_norm=self.use_qk_norm,
+            use_v_norm=self.use_v_norm,
+            use_bias_in_attn_linear=self.use_bias_in_attn_linear,
             te_mha=self.te_mha or self.te_fp8_mha,
         )
 

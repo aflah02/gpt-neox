@@ -300,6 +300,47 @@ class NeoXArgsModel(NeoXArgsTemplate):
     flag disabled.
     """
 
+    multi_latent_attention: bool = False
+    """
+    Use Multi-head Latent Attention (MLA, https://arxiv.org/abs/2405.04434), as in
+    DeepSeek-V2/V3 and Megatron-core. Keys and values are up-projected from a shared
+    low-rank latent of width `kv_lora_rank`, and queries from a latent of width
+    `q_lora_rank`. Each query and key head is `qk_head_dim` wide, plus `qk_pos_emb_head_dim`
+    rotary dimensions; the rotary part of the key is shared by all heads. Values are
+    `v_head_dim` wide. The latents are normalized with `norm`.
+
+    Replaces `head_dim` and `num_kv_heads`. Requires `pos_emb: rotary` with `rotary_pct: 1`.
+    When decoding with a KV cache, the normalized key/value latent and the rotated shared key
+    are cached instead of the full keys and values.
+    """
+
+    q_lora_rank: Optional[int] = 512
+    """
+    Width of the query latent in multi-latent attention. Set to None to project queries
+    straight from the hidden states, as DeepSeek-V2-Lite does.
+    """
+
+    kv_lora_rank: int = 512
+    """
+    Width of the shared key/value latent in multi-latent attention.
+    """
+
+    qk_head_dim: int = 128
+    """
+    Width of the non-rotary part of each query and key head in multi-latent attention.
+    """
+
+    qk_pos_emb_head_dim: int = 64
+    """
+    Width of the rotary part of each query and key head in multi-latent attention. The
+    attention head width used for the softmax scale is qk_head_dim + qk_pos_emb_head_dim.
+    """
+
+    v_head_dim: int = 128
+    """
+    Width of each value head in multi-latent attention.
+    """
+
     layernorm_epsilon: float = 1.0e-5
     """
     Layer norm epsilon.

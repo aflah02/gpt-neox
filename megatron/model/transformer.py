@@ -511,12 +511,33 @@ class ParallelSelfAttention(nn.Module):
         self.layer_number = layer_number
         # Per attention head and per partition values.
         world_size = mpu.get_model_parallel_world_size()
-        self.hidden_size_per_attention_head = get_attention_head_dim(neox_args)
+        self.sequence_parallel = neox_args.sequence_parallel
+        self.multi_latent_attention = neox_args.multi_latent_attention
+        if self.multi_latent_attention:
+            # Multi-latent attention: query/key heads are qk_head_dim + qk_pos_emb_head_dim
+            # wide, which sets the softmax scale, and value heads are v_head_dim wide.
+            self.q_lora_rank = neox_args.q_lora_rank
+            self.kv_lora_rank = neox_args.kv_lora_rank
+            self.qk_head_dim = neox_args.qk_head_dim
+            self.qk_pos_emb_head_dim = neox_args.qk_pos_emb_head_dim
+            self.v_head_dim = neox_args.v_head_dim
+            self.hidden_size_per_attention_head = (
+                self.qk_head_dim + self.qk_pos_emb_head_dim
+            )
+            value_head_dim = self.v_head_dim
+        else:
+            self.hidden_size_per_attention_head = get_attention_head_dim(neox_args)
+            value_head_dim = self.hidden_size_per_attention_head
         self.query_hidden_size = (
             neox_args.num_attention_heads * self.hidden_size_per_attention_head
         )
         self.query_hidden_size_per_partition = mpu.divide(
             self.query_hidden_size, world_size
+        )
+        # Width of the attention output (the dense layer's input): all value heads.
+        self.context_hidden_size = neox_args.num_attention_heads * value_head_dim
+        self.context_hidden_size_per_partition = mpu.divide(
+            self.context_hidden_size, world_size
         )
         self.num_attention_heads_per_partition = mpu.divide(
             neox_args.num_attention_heads, world_size
@@ -634,7 +655,9 @@ class ParallelSelfAttention(nn.Module):
             "qkv": (True, False),
         }[neox_args.use_bias_in_attn_linear]
 
-        if not self.gqa:
+        if self.multi_latent_attention:
+            self._init_mla_projections(neox_args, ColumnParallelLinear, init_method)
+        elif not self.gqa:
             # Strided linear layer.
             self.query_key_value = ColumnParallelLinear(
                 neox_args=neox_args,
@@ -664,9 +687,11 @@ class ParallelSelfAttention(nn.Module):
         )
         # Flash Attention applies one score scale, which defaults to 1/sqrt(head_dim).
         # μP and CompleteP use 1/(head_dim * mup_attn_temp) instead.
+        # MLA always passes the scale: flash attention would otherwise take it from the
+        # width of the query heads, which forward may zero-pad for flash attention.
         self.flash_softmax_scale = (
             None
-            if neox_args.parameterization == "sp"
+            if neox_args.parameterization == "sp" and not self.multi_latent_attention
             else (coeff if coeff is not None else 1.0) / self.norm_factor
         )
 
@@ -681,18 +706,20 @@ class ParallelSelfAttention(nn.Module):
 
         # TODO: this arg shouldn't need to be passed in - get from neox_args
         if rotary:
-            if neox_args.rotary_pct == 1:
+            # Multi-latent attention rotates its qk_pos_emb_head_dim dimensions in full.
+            if self.multi_latent_attention or neox_args.rotary_pct == 1:
                 self.rotary_ndims = None
             else:
                 assert neox_args.rotary_pct < 1
                 self.rotary_ndims = int(
                     self.hidden_size_per_attention_head * neox_args.rotary_pct
                 )
-            dim = (
-                self.rotary_ndims
-                if self.rotary_ndims is not None
-                else self.hidden_size_per_attention_head
-            )
+            if self.multi_latent_attention:
+                dim = self.qk_pos_emb_head_dim
+            elif self.rotary_ndims is not None:
+                dim = self.rotary_ndims
+            else:
+                dim = self.hidden_size_per_attention_head
             self.rotary_emb = RotaryEmbedding(
                 dim,
                 base=neox_args.rotary_emb_base,
@@ -763,7 +790,7 @@ class ParallelSelfAttention(nn.Module):
         # Output.
         self.dense = RowParallelLinear(
             neox_args=neox_args,
-            input_size=self.query_hidden_size,
+            input_size=self.context_hidden_size,
             output_size=neox_args.hidden_size,
             input_is_parallel=True,
             init_method=output_layer_init_method,
@@ -1112,6 +1139,181 @@ class ParallelSelfAttention(nn.Module):
             "expected 'per_head' or 'across_heads'."
         )
 
+    def _init_mla_projections(self, neox_args, ColumnParallelLinear, init_method):
+        """Build the multi-latent attention projections (Megatron-core's MLASelfAttention).
+
+        The down projections are column-parallel and their outputs are gathered, so each
+        rank holds the full latents; the up projections are split by head.
+        """
+        norm, eps = get_norm(neox_args)
+        num_heads = neox_args.num_attention_heads
+
+        def linear(input_size, output_size):
+            return ColumnParallelLinear(
+                neox_args=neox_args,
+                input_size=input_size,
+                output_size=output_size,
+                gather_output=False,
+                init_method=init_method,
+                bias=False,
+            )
+
+        if self.q_lora_rank is None:
+            # Queries straight from the hidden states.
+            self.linear_q_proj = linear(
+                neox_args.hidden_size, num_heads * self.hidden_size_per_attention_head
+            )
+        else:
+            self.linear_q_down_proj = linear(neox_args.hidden_size, self.q_lora_rank)
+            self.q_layernorm = norm(self.q_lora_rank, eps=eps)
+            self.linear_q_up_proj = linear(
+                self.q_lora_rank, num_heads * self.hidden_size_per_attention_head
+            )
+
+        # The key/value latent, plus the rotary part of the key that all heads share.
+        self.linear_kv_down_proj = linear(
+            neox_args.hidden_size, self.kv_lora_rank + self.qk_pos_emb_head_dim
+        )
+        self.kv_layernorm = norm(self.kv_lora_rank, eps=eps)
+        self.linear_kv_up_proj = linear(
+            self.kv_lora_rank, num_heads * (self.qk_head_dim + self.v_head_dim)
+        )
+
+    def _apply_mla_rotary(self, q_pos_emb, k_pos_emb, offset, cu_seqlens, max_seqlen):
+        """Rotate the rotary parts of the queries [s, b, np, d] and shared key [s, b, 1, d]."""
+
+        # The projections lay each rotary half out interleaved, as DeepSeek's
+        # checkpoints do; regroup to [even dims, odd dims] before rotating halves
+        # (Megatron-core's mla_rotary_interleaved).
+        def deinterleave(x):
+            return torch.cat((x[..., 0::2], x[..., 1::2]), dim=-1)
+
+        q_pos_emb, k_pos_emb = deinterleave(q_pos_emb), deinterleave(k_pos_emb)
+
+        if cu_seqlens is not None:
+            # Rotary positions restart at every document boundary in cu_seqlens.
+            cos, sin = self.rotary_emb(k_pos_emb, seq_len=max_seqlen)
+            rotary_dim = cos.size(-1)
+            flash_cos = cos[:, 0, 0, : rotary_dim // 2].contiguous()
+            flash_sin = sin[:, 0, 0, : rotary_dim // 2].contiguous()
+            return (
+                self.flash_apply_rotary_fn(
+                    x.squeeze(1).contiguous(),
+                    flash_cos,
+                    flash_sin,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                ).unsqueeze(1)
+                for x in (q_pos_emb, k_pos_emb)
+            )
+
+        cos, sin = self.rotary_emb(k_pos_emb, seq_len=k_pos_emb.shape[0] + offset)
+        apply_rotary_fn = (
+            apply_rotary_pos_emb_torch if self.bf16 else apply_rotary_pos_emb
+        )
+        return apply_rotary_fn(q_pos_emb, k_pos_emb, cos, sin, offset=offset)
+
+    def mla_project(
+        self, hidden_states, layer_past=None, cu_seqlens=None, max_seqlen=None
+    ):
+        """Multi-latent attention query, key and value (Megatron-core's MLASelfAttention).
+
+        Returns query [sq, b, np, qk_head_dim + qk_pos_emb_head_dim], key of the same
+        width, value [sk, b, np, v_head_dim] and the KV cache entry: the normalized
+        key/value latents and the rotated shared key of every token so far,
+        [sk, b, kv_lora_rank + qk_pos_emb_head_dim].
+        """
+        num_heads = self.num_attention_heads_per_partition
+        has_past = exists(layer_past) and layer_past.numel() > 0
+        if (has_past or self.use_cache) and self.sequence_parallel:
+            raise NotImplementedError(
+                "multi_latent_attention does not support a KV cache with sequence_parallel."
+            )
+
+        # =====================
+        # Query
+        # =====================
+        if self.q_lora_rank is None:
+            # [sq, b, h] --> [sq, b, np * (qk_head_dim + qk_pos_emb_head_dim)]
+            query, _ = self.linear_q_proj(hidden_states)
+        else:
+            # [sq, b, h] --> [sq, b, q_lora_rank / p] --> (gather) [sq, b, q_lora_rank].
+            # With sequence parallelism the down projection has gathered the sequence.
+            q_compressed, _ = self.linear_q_down_proj(hidden_states)
+            q_compressed = mpu.gather_from_model_parallel_region(q_compressed)
+            if self.sequence_parallel:
+                # The column-parallel up projection takes [sq / p, b, q_lora_rank].
+                q_compressed = mpu.scatter_to_sequence_parallel_region(
+                    q_compressed, seq_dim=0
+                )
+            query, _ = self.linear_q_up_proj(self.q_layernorm(q_compressed))
+        # [sq, b, np * (qk_head_dim + qk_pos_emb_head_dim)]
+        # --> [sq, b, np, qk_head_dim + qk_pos_emb_head_dim]
+        query = query.view(
+            *query.shape[:-1], num_heads, self.hidden_size_per_attention_head
+        )
+        q_no_pe, q_pos_emb = torch.split(
+            query, [self.qk_head_dim, self.qk_pos_emb_head_dim], dim=-1
+        )
+
+        # =====================
+        # Key/value latent
+        # =====================
+        # [sq, b, h] --> [sq, b, (kv_lora_rank + qk_pos_emb_head_dim) / p]
+        # --> (gather) [sq, b, kv_lora_rank + qk_pos_emb_head_dim]
+        kv_combined, _ = self.linear_kv_down_proj(hidden_states)
+        kv_combined = mpu.gather_from_model_parallel_region(kv_combined)
+        kv_compressed, k_pos_emb = torch.split(
+            kv_combined, [self.kv_lora_rank, self.qk_pos_emb_head_dim], dim=-1
+        )
+        if self.sequence_parallel:
+            # The column-parallel up projection takes [sq / p, b, kv_lora_rank].
+            kv_compressed = mpu.scatter_to_sequence_parallel_region(
+                kv_compressed, seq_dim=0
+            )
+        kv_compressed = self.kv_layernorm(kv_compressed)
+        # Every rank uses the shared rotary key for its own heads only, so its
+        # gradient has to be summed over the tensor-parallel ranks. (Megatron-core
+        # gets this sum from the sequence-parallel all-gather when the down
+        # projection is replicated, but not from a column-parallel down projection.)
+        k_pos_emb = mpu.copy_to_model_parallel_region(k_pos_emb)
+        # [sq, b, qk_pos_emb_head_dim] --> [sq, b, 1, qk_pos_emb_head_dim]
+        k_pos_emb = k_pos_emb.unsqueeze(-2)
+
+        # =====================
+        # Rotary embeddings
+        # =====================
+        offset = layer_past.shape[0] if has_past else 0
+        q_pos_emb, k_pos_emb = self._apply_mla_rotary(
+            q_pos_emb, k_pos_emb, offset, cu_seqlens, max_seqlen
+        )
+        query = torch.cat((q_no_pe, q_pos_emb), dim=-1)
+
+        # =====================
+        # Latent KV cache
+        # =====================
+        present = None
+        if has_past or self.use_cache:
+            # [sq, b, kv_lora_rank + qk_pos_emb_head_dim]
+            present = torch.cat((kv_compressed, k_pos_emb.squeeze(-2)), dim=-1)
+            if has_past:
+                present = torch.cat((layer_past.type_as(present), present), dim=0)
+            kv_compressed, k_pos_emb = torch.split(
+                present, [self.kv_lora_rank, self.qk_pos_emb_head_dim], dim=-1
+            )
+            k_pos_emb = k_pos_emb.unsqueeze(-2)
+
+        # =====================
+        # Key and value
+        # =====================
+        # [sk, b, kv_lora_rank] --> [sk, b, np * (qk_head_dim + v_head_dim)]
+        kv, _ = self.linear_kv_up_proj(kv_compressed)
+        # --> [sk, b, np, qk_head_dim + v_head_dim]
+        kv = kv.view(*kv.shape[:-1], num_heads, self.qk_head_dim + self.v_head_dim)
+        k_no_pe, value = torch.split(kv, [self.qk_head_dim, self.v_head_dim], dim=-1)
+        key = torch.cat((k_no_pe, k_pos_emb.expand(*k_no_pe.shape[:-1], -1)), dim=-1)
+        return query.contiguous(), key.contiguous(), value.contiguous(), present
+
     def gqa_project(self, hidden_states, attention_mask, layer_past=None):
         # QKV projection and separation into separate Q/K/V layers for GQA,
         # where KV projections may be smaller than Q projection.
@@ -1210,7 +1412,17 @@ class ParallelSelfAttention(nn.Module):
         # =====================
         # Query, Key, and Value
         # =====================
-        if not self.gqa:
+        if self.multi_latent_attention:
+            # mla_project also applies the rotary embeddings and the latent KV cache.
+            # output shapes: 2 x [sq, b, np, qk_head_dim + qk_pos_emb_head_dim],
+            # [sk, b, np, v_head_dim]
+            query_layer, key_layer, value_layer, present = self.mla_project(
+                hidden_states,
+                layer_past=layer_past,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
+        elif not self.gqa:
             # QKV projection for MHA.
 
             # Attention heads [sq, b, h] --> [sq, b, (np * 3 * hn)]
@@ -1238,7 +1450,7 @@ class ParallelSelfAttention(nn.Module):
                 hidden_states, attention_mask, layer_past=layer_past
             )
 
-        if exists(self.rotary_emb):
+        if exists(self.rotary_emb) and not self.multi_latent_attention:
             if exists(self.rotary_ndims):
                 # partial rotary
                 query_rot, query_pass = (
@@ -1298,17 +1510,30 @@ class ParallelSelfAttention(nn.Module):
         # Cache key and value for inference
         # ==================================
 
-        if exists(layer_past) and layer_past.numel() > 0:
+        # (mla_project has handled the multi-latent attention cache.)
+        if (
+            not self.multi_latent_attention
+            and exists(layer_past)
+            and layer_past.numel() > 0
+        ):
             past_key, past_value = layer_past
             key_layer = torch.cat((past_key.type_as(key_layer), key_layer), dim=0)
             value_layer = torch.cat(
                 (past_value.type_as(value_layer), value_layer), dim=0
             )
 
-        if self.use_cache:
+        if self.use_cache and not self.multi_latent_attention:
             present = torch.stack((key_layer, value_layer))
 
         if self.use_flash_attention:
+            # Flash attention needs one head width for Q, K and V. Zero-padding Q and K
+            # leaves the scores unchanged; padding V adds columns that are cut off below.
+            value_head_dim = value_layer.size(-1)
+            head_dim = max(query_layer.size(-1), value_head_dim)
+            query_layer, key_layer, value_layer = (
+                F.pad(x, (0, head_dim - x.size(-1))) if x.size(-1) < head_dim else x
+                for x in (query_layer, key_layer, value_layer)
+            )
             context_layer = self.flash_attention(
                 query_layer,
                 key_layer,
@@ -1316,6 +1541,8 @@ class ParallelSelfAttention(nn.Module):
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
             )
+            # [b, np, sq, head_dim] --> [b, np, sq, value_head_dim]
+            context_layer = context_layer[..., :value_head_dim]
         else:
             context_layer = self.attention(
                 query_layer, key_layer, value_layer, layer_past, attention_mask
@@ -1324,9 +1551,9 @@ class ParallelSelfAttention(nn.Module):
         # [b, np, sq, hn] --> [sq, b, np, hn]
         context_layer = context_layer.permute(2, 0, 1, 3).contiguous()
 
-        # [sq, b, np, hn] --> [sq, b, qp]
+        # [sq, b, np, hn] --> [sq, b, np * hn]
         new_context_layer_shape = context_layer.size()[:-2] + (
-            self.query_hidden_size_per_partition,
+            self.context_hidden_size_per_partition,
         )
         context_layer = context_layer.view(*new_context_layer_shape)
 
