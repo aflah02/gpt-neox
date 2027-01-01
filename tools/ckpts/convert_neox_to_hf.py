@@ -419,6 +419,21 @@ def create_config(neox_config, architecture="neox", is_rm=False, pad_token_id=-1
                 "rope_scaling": get_key(neox_config, "rope-scaling"),
             }
         )
+        rope_scaling = args["rope_scaling"] or {}
+        if rope_scaling.get("rope_type", rope_scaling.get("type")) == "yarn":
+            # HF (as of 4.51) takes YaRN's factor from max_position_embeddings /
+            # original_max_position_embeddings instead of rope_scaling["factor"]
+            hf_factor = (
+                args["max_position_embeddings"]
+                / rope_scaling["original_max_position_embeddings"]
+            )
+            if hf_factor != rope_scaling["factor"]:
+                print(
+                    f"WARNING: HF may compute YaRN with factor {hf_factor} "
+                    "(max_position_embeddings / original_max_position_embeddings) "
+                    f"instead of rope_scaling's factor {rope_scaling['factor']}; set "
+                    "max-position-embeddings to their product for identical outputs"
+                )
 
         if architecture == "mistral":
             # mistral-specific options

@@ -35,8 +35,41 @@ class SinusoidalPositionalEmbedding(torch.nn.Module):
         return emb[None, :, :]
 
 
-def scale_rope_inv_freq(inv_freq, rope_scaling):
-    """Rescale RoPE frequencies as HF's "linear" and "llama3" rope_scaling do."""
+def _yarn_mscale(scale, mscale=1.0):
+    if scale <= 1:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+def rope_attention_factor(rope_scaling):
+    """Factor that cos and sin are multiplied by (1.0 for every type but "yarn").
+
+    For "yarn" this is the paper's sqrt(1/t) = 0.1 * ln(factor) + 1, unless the config
+    sets "attention_factor" itself or DeepSeek's "mscale" and "mscale_all_dim".
+    """
+    if not rope_scaling:
+        return 1.0
+    rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+    if rope_type != "yarn":
+        return 1.0
+    if rope_scaling.get("attention_factor") is not None:
+        return float(rope_scaling["attention_factor"])
+    factor = rope_scaling["factor"]
+    mscale = rope_scaling.get("mscale")
+    mscale_all_dim = rope_scaling.get("mscale_all_dim")
+    if mscale and mscale_all_dim:
+        return float(
+            _yarn_mscale(factor, mscale) / _yarn_mscale(factor, mscale_all_dim)
+        )
+    return float(_yarn_mscale(factor))
+
+
+def scale_rope_inv_freq(inv_freq, rope_scaling, dim=None, base=None):
+    """Rescale RoPE frequencies as HF's "linear", "llama3" and "yarn" rope_scaling do.
+
+    dim and base are only needed for "yarn": dim is the width the frequencies are
+    spaced over (inv_freq[i] = base ** (-2 * i / dim)).
+    """
     if not rope_scaling:
         return inv_freq
     rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
@@ -52,6 +85,42 @@ def scale_rope_inv_freq(inv_freq, rope_scaling):
         wavelen = 2 * math.pi / inv_freq
         smooth = ((old_len / wavelen - low) / (high - low)).clamp(0, 1)
         return (1 - smooth) * inv_freq / factor + smooth * inv_freq
+    if rope_type == "yarn":
+        # YaRN's "NTK-by-parts" interpolation (https://arxiv.org/abs/2309.00071):
+        # frequency pairs that turn more than beta_fast times over the original
+        # context keep their frequency, pairs that turn fewer than beta_slow times
+        # are divided by factor, and a linear ramp over the pair index blends the rest.
+        # Unlike HF 4.51, which replaces factor with max_position_embeddings /
+        # original_max_position_embeddings whenever the latter is set, this always
+        # uses factor, as the paper's and DeepSeek's reference code do.
+        assert dim is not None and base is not None, "yarn needs dim and base"
+        if rope_scaling.get("original_max_position_embeddings") is None:
+            raise ValueError(
+                'rope_scaling of type "yarn" needs "original_max_position_embeddings", '
+                "the context length the model was trained with before scaling"
+            )
+        old_len = rope_scaling["original_max_position_embeddings"]
+        beta_fast = rope_scaling.get("beta_fast") or 32
+        beta_slow = rope_scaling.get("beta_slow") or 1
+        truncate = rope_scaling.get("truncate", True)
+
+        def correction_dim(num_rotations):
+            # The pair index whose wavelength fits num_rotations times into old_len
+            return (dim * math.log(old_len / (num_rotations * 2 * math.pi))) / (
+                2 * math.log(base)
+            )
+
+        low, high = correction_dim(beta_fast), correction_dim(beta_slow)
+        if truncate:
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, dim - 1)
+        if low == high:
+            high += 0.001  # avoid dividing by zero
+        ramp = (
+            (torch.arange(inv_freq.numel(), dtype=torch.float32) - low) / (high - low)
+        ).clamp(0, 1)
+        # ramp is 0 for the fast pairs (kept) and 1 for the slow ones (interpolated)
+        return inv_freq / factor * ramp + inv_freq * (1 - ramp)
     raise ValueError(f"Unsupported rope_scaling type: {rope_type}")
 
 
@@ -76,6 +145,8 @@ class RotaryEmbedding(torch.nn.Module):
         self.base = base
         self.dim = dim
         self.frequency_dim = dim if frequency_dim is None else frequency_dim
+        # YaRN scales cos and sin (so q and k, and the attention logits by its square)
+        self.attention_factor = rope_attention_factor(rope_scaling)
 
         # precompute cos_cached, sin_cached in fp32
         cos_cached, sin_cached, inv_freq = self._prepare_cache(
@@ -92,7 +163,9 @@ class RotaryEmbedding(torch.nn.Module):
         inv_freq = 1.0 / (
             base ** (torch.arange(0, self.dim, 2).float() / self.frequency_dim)
         )
-        inv_freq = scale_rope_inv_freq(inv_freq, self.rope_scaling)
+        inv_freq = scale_rope_inv_freq(
+            inv_freq, self.rope_scaling, dim=self.frequency_dim, base=base
+        )
 
         t = torch.arange(seq_len).type_as(inv_freq)
         freqs = torch.einsum("i,j->ij", t, inv_freq)
@@ -100,8 +173,8 @@ class RotaryEmbedding(torch.nn.Module):
 
         self.emb = emb.reshape(emb.size(0), 1, 1, emb.size(1))
 
-        cos_cached = emb.cos()[:, None, None, :]
-        sin_cached = emb.sin()[:, None, None, :]
+        cos_cached = emb.cos()[:, None, None, :] * self.attention_factor
+        sin_cached = emb.sin()[:, None, None, :] * self.attention_factor
 
         return (
             cos_cached.to(precision),
@@ -112,6 +185,13 @@ class RotaryEmbedding(torch.nn.Module):
     def get_emb(self):
         # Transformer Engine takes cos/sin of these angles itself, so keep them in
         # fp32: casting to bf16/fp16 first rounds positions past 256/2048
+        if self.attention_factor != 1.0:
+            # The angles can't carry YaRN's scaling of cos and sin
+            raise ValueError(
+                "Transformer Engine attention does not support a RoPE attention "
+                f"factor other than 1 (rope_scaling {self.rope_scaling} gives "
+                f"{self.attention_factor}); use NeoX attention instead"
+            )
         return self.emb.float().cuda()
 
     def forward(self, x, seq_dim=0, seq_len=None):

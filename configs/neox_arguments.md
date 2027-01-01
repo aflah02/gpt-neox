@@ -744,6 +744,11 @@ Model Arguments
     RoPE frequency scaling, written as in a HF config.json, e.g.
     {"rope_type": "linear", "factor": 4.0} or {"rope_type": "llama3", "factor": 8.0,
     "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}.
+    YaRN takes {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768},
+    with optional "beta_fast" (default 32), "beta_slow" (default 1), "truncate" (default true),
+    and "attention_factor" or DeepSeek's "mscale" and "mscale_all_dim". YaRN also multiplies
+    cos and sin by its attention factor (0.1 * ln(factor) + 1 by default), which Transformer
+    Engine attention does not support.
     None uses plain RoPE.
 
 - **rotary_save_freqs_buffer**: bool
