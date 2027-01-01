@@ -1657,6 +1657,56 @@ class NeoXArgs(*BASE_CLASSES):
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
+    def _validate_adamh(self):
+        """AdamH maps DeepSpeed's flat partitions back to model matrices and handles
+        only the layouts that megatron.model.utils.mark_adamh_params knows."""
+        params = (self.optimizer or {}).get("params", {})
+        if self.weight_decay != 0:
+            raise ValueError(
+                "optimizer type adamh has no weight decay; set weight_decay: 0"
+            )
+        if self.parameterization != "sp":
+            raise ValueError("optimizer type adamh requires parameterization: sp")
+        if params.get("max_grad_norm", 0) > 0 and self.gradient_clipping > 0:
+            raise ValueError(
+                "optimizer type adamh clips gradients itself with max_grad_norm; "
+                "set gradient_clipping: 0"
+            )
+        if self.precision not in (None, "fp32", "bfloat16"):
+            raise ValueError("optimizer type adamh supports fp32 and bfloat16 only")
+        zero = self.zero_optimization or {}
+        if zero.get("stage", 0) > 2:
+            raise ValueError("optimizer type adamh supports ZeRO stages 0-2")
+        offload = zero.get("offload_optimizer") or {}
+        if zero.get("cpu_offload") or offload.get("device", "none") != "none":
+            raise ValueError("optimizer type adamh doesn't support ZeRO offload")
+        if self.moe_num_experts > 1:
+            raise ValueError("optimizer type adamh doesn't support MoE")
+        te_flags = [
+            name
+            for name in (
+                "te_columnparallel",
+                "te_rowparallel",
+                "te_layernorm_mlp",
+                "te_mha",
+                "te_fp8_mha",
+            )
+            if getattr(self, name)
+        ]
+        if te_flags:
+            raise ValueError(
+                "optimizer type adamh doesn't support Transformer Engine layers: "
+                + ", ".join(te_flags)
+            )
+        unsupported_layers = sorted(
+            set(self.attention_config) & {"gmlp", "amlp", "mamba", "rwkv"}
+        )
+        if unsupported_layers:
+            raise ValueError(
+                "optimizer type adamh supports attention layers only, not "
+                + ", ".join(unsupported_layers)
+            )
+
     def validate_values(self):
         # the current codebase assumes running with deepspeed only
         if not self.deepspeed:
@@ -1723,6 +1773,8 @@ class NeoXArgs(*BASE_CLASSES):
 
         if self.parameterization != "sp":
             self._validate_parameterization()
+        if self.optimizer_type.lower() == "adamh":
+            self._validate_adamh()
 
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:

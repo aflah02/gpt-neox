@@ -783,10 +783,20 @@ class NeoXArgsOptimizer(NeoXArgsTemplate):
         "madgrad_wd",
         "sgd",
         "lion",
+        "adamh",
     ] = "adam"
     """
-    Type of optimizer to use. Choose from ['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion']
+    Type of optimizer to use. Choose from ['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion', 'adamh']
     NOTE: sgd will use MuSGD from Mup. Mup must be enabled for this optimizer.
+    'adamh' is Adam with Hyperball (AdamH) from Levanter and Marin's Delphi scaling suite.
+    Linear weights stay at their initial Frobenius norm, with the fused QKV projection
+    and gated MLP input split into their separate matrices, and the other parameters take
+    a plain Adam step at adam_lr, with no weight decay. Its optimizer params are lr,
+    adam_lr, betas, eps and max_grad_norm, which clips the AdamH and Adam gradients by
+    their separate global norms, as Levanter does, and needs gradient_clipping: 0.
+    It needs weight_decay: 0, parameterization: sp, fp32 or bf16, and ZeRO stage 0-2
+    without offload, and it doesn't support MoE, Transformer Engine or non-attention
+    layer types.
     """
 
     use_bnb_optimizer: bool = False

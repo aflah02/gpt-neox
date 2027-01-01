@@ -1074,6 +1074,24 @@ def get_optimizer(model, neox_args, dummy=False):
             weight_decay=neox_args.weight_decay,
             **neox_args.optimizer["params"],
         )
+    elif neox_args.optimizer_type.lower() == "adamh":
+        from .optimizers import AdamH
+        from .model.utils import mark_adamh_params
+
+        mark_adamh_params(model)
+        if neox_args.zero_optimization["stage"] != 0:
+            neox_args.deepspeed_extra_args = {
+                **(neox_args.deepspeed_extra_args or {}),
+                "zero_allow_untested_optimizer": True,
+            }
+        optimizer = AdamH(
+            param_groups,
+            tensor_parallel_group=mpu.get_model_parallel_group(),
+            pipe_parallel_group=(
+                mpu.get_pipe_parallel_group() if neox_args.is_pipe_parallel else None
+            ),
+            **neox_args.optimizer["params"],
+        )
     elif neox_args.optimizer_type.lower() == "sgd":
         optimizer = torch.optim.SGD(
             param_groups,

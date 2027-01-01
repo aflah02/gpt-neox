@@ -96,6 +96,77 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
     return weight_decay_params, no_weight_decay_params
 
 
+def mark_adamh_params(module: Any):
+    """Set adamh_row_blocks on the matrices AdamH keeps at a fixed norm.
+
+    Every linear weight is one matrix, except that the fused QKV projection holds
+    separate Q, K and V matrices and the first layer of a gated MLP holds separate
+    up and gate matrices, as in Levanter. Embeddings, including a readout tied to
+    them, norms and biases are left to plain Adam. Row blocks describe this rank's
+    shard; AdamH reduces the norms of model-parallel weights across ranks.
+    """
+    from megatron.model.transformer import ParallelMLP, ParallelSelfAttention
+    from megatron.model.word_embeddings import Embedding, SoftEmbedding
+
+    embedding_types = (
+        Embedding,
+        SoftEmbedding,
+        mpu.VocabParallelEmbedding,
+        torch.nn.Embedding,
+    )
+    linear_types = (mpu.ColumnParallelLinear, mpu.RowParallelLinear, torch.nn.Linear)
+    embedding_params = {
+        id(p)
+        for m in module.modules()
+        if isinstance(m, embedding_types)
+        for p in m.parameters()
+    }
+    for m in module.modules():
+        if not isinstance(m, linear_types) or id(m.weight) in embedding_params:
+            continue
+        if not m.weight.requires_grad or m.weight.dim() != 2:
+            continue
+        m.weight.adamh_row_blocks = ((0, m.weight.shape[0], 0),)
+
+    for m in module.modules():
+        if isinstance(m, ParallelSelfAttention):
+            weight = m.query_key_value.weight
+            if not hasattr(weight, "adamh_row_blocks"):
+                continue
+            q_rows = (
+                m.num_attention_heads_per_partition * m.hidden_size_per_attention_head
+            )
+            kv_rows = m.num_kv_heads_per_partition * m.hidden_size_per_attention_head
+            if m.gqa:
+                # Rows are [Q; K; V] on each rank
+                weight.adamh_row_blocks = (
+                    (0, q_rows, 0),
+                    (q_rows, q_rows + kv_rows, 1),
+                    (q_rows + kv_rows, q_rows + 2 * kv_rows, 2),
+                )
+            else:
+                # Rows are [head, (Q, K, V), head_dim] on each rank
+                head_dim = m.hidden_size_per_attention_head
+                weight.adamh_row_blocks = tuple(
+                    (
+                        (3 * head + j) * head_dim,
+                        (3 * head + j + 1) * head_dim,
+                        j,
+                    )
+                    for head in range(m.num_attention_heads_per_partition)
+                    for j in range(3)
+                )
+            assert weight.adamh_row_blocks[-1][1] == weight.shape[0]
+        elif isinstance(m, ParallelMLP) and m.is_gated:
+            weight = m.linear1.weight
+            if not hasattr(weight, "adamh_row_blocks"):
+                continue
+            # Gated_Activation chunks this rank's output into [x; gate]
+            half = weight.shape[0] // 2
+            assert 2 * half == weight.shape[0] == 2 * m.linear2.weight.shape[1]
+            weight.adamh_row_blocks = ((0, half, 0), (half, 2 * half, 1))
+
+
 def exists(x):
     return x is not None
 

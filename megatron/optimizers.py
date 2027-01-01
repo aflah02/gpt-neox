@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+import logging
+
 import torch
 from torch.optim import Optimizer
 
@@ -493,5 +495,385 @@ class Lion(Optimizer):
                     group["betas"][0],
                     group["betas"][1],
                 )
+
+        return loss
+
+
+# Levanter's floor on the update norm in its norm-preserving update
+_ADAMH_NORM_FLOOR = 1e-10
+# Elements summed per chunk when reducing over blocks (see _AdamHLayout.segment_sums)
+_ADAMH_CHUNK = 256
+
+
+def _all_reduce(tensor, group):
+    if (
+        group is not None
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size(group=group) > 1
+    ):
+        torch.distributed.all_reduce(tensor, group=group)
+
+
+class _AdamHLayout:
+    """Where AdamH blocks sit inside one tensor that the optimizer steps.
+
+    The tensor is either a model parameter or a flat fp32 partition that DeepSpeed's
+    BF16 or ZeRO 1/2 optimizer hands over in place of the parameters. It is split into
+    contiguous segments, each lying in one block (AdamH) or in Adam elements (block -1),
+    with a weight that is 0 where the segment must not count towards a sum across
+    ranks because another rank holds the same values.
+    """
+
+    def __init__(self, tensor, segments, num_blocks, partitioned, dp_group):
+        self.numel = tensor.numel()
+        self.partitioned = partitioned
+        self.dp_group = dp_group
+        device = tensor.device
+        starts = [s[0] for s in segments]
+        self.lengths = torch.tensor([s[1] for s in segments], device=device)
+        blocks = torch.tensor([s[2] for s in segments], device=device)
+        self.is_adamh = blocks >= 0
+        # Adam segments point at a spare slot past the last block
+        self.block_index = torch.where(self.is_adamh, blocks, num_blocks)
+        self.weight = torch.tensor(
+            [s[3] for s in segments], dtype=torch.float64, device=device
+        )
+
+        # Sums over segments come from chunk prefix sums plus the part of the chunk
+        # before each boundary, gathered here once (see segment_sums)
+        boundaries = torch.tensor(starts + [self.numel], device=device)
+        self.boundary_chunk = torch.div(boundaries, _ADAMH_CHUNK, rounding_mode="floor")
+        chunk_start = self.boundary_chunk * _ADAMH_CHUNK
+        offsets = torch.arange(_ADAMH_CHUNK, device=device)
+        self.gather_mask = offsets[None, :] < (boundaries - chunk_start)[:, None]
+        self.gather_index = torch.where(
+            self.gather_mask, chunk_start[:, None] + offsets[None, :], 0
+        )
+
+    def segment_sums(self, x):
+        """Sums of the flat tensor x over each segment, in fp64.
+
+        torch.segment_reduce sums each segment in one thread, which is slow and loses
+        precision on segments with hundreds of millions of elements. Instead, sum
+        fixed-size chunks, take fp64 prefix sums over them, and add the partial chunk
+        before each segment boundary.
+        """
+        full = self.numel // _ADAMH_CHUNK
+        chunk_sums = (
+            x[: full * _ADAMH_CHUNK]
+            .view(full, _ADAMH_CHUNK)
+            .sum(dim=1, dtype=torch.float64)
+        )
+        prefix = torch.zeros(full + 1, dtype=torch.float64, device=x.device)
+        torch.cumsum(chunk_sums, dim=0, out=prefix[1:])
+        partial = (x[self.gather_index] * self.gather_mask).sum(
+            dim=1, dtype=torch.float64
+        )
+        sums_before = prefix[self.boundary_chunk] + partial
+        return sums_before[1:] - sums_before[:-1]
+
+    def expand(self, values):
+        """Repeat a per-segment value over the elements of each segment."""
+        return torch.repeat_interleave(values, self.lengths, output_size=self.numel)
+
+
+class AdamH(Optimizer):
+    """Adam with Hyperball (AdamH), from Levanter and Marin's Delphi scaling suite.
+
+    Matrix weights stay on the sphere of their initial Frobenius norm. With u the
+    Adam direction m_hat / (sqrt(v_hat) + eps) of a matrix p, each step is
+
+        p' = p - lr * u * ||p|| / ||u||
+        p  = p' * ||p|| / ||p'||
+
+    Parameters without an ``adamh_row_blocks`` attribute (embeddings, norms, biases)
+    take a plain Adam step with ``adam_lr``. Neither kind has weight decay.
+
+    ``adamh_row_blocks`` is a sequence of ``(row_start, row_end, block)`` covering
+    the rows of a matrix: rows with the same block form one matrix for the norms, so
+    a fused projection such as QKV is treated as separate Q, K and V matrices as in
+    Levanter. A block split across tensor-parallel ranks (``model_parallel``
+    parameters) or across DeepSpeed's data-parallel partitions has its norms reduced
+    across them. ``adam_lr`` follows the scheduler's ``lr`` at a fixed ratio.
+
+    ``max_grad_norm`` clips the gradients of the AdamH matrices and of the Adam
+    parameters separately, each by its own global norm, as Levanter does. Leave
+    DeepSpeed's ``gradient_clipping`` at 0 when using it.
+
+    Arguments:
+        params: parameters or parameter groups; DeepSpeed may later swap them for
+            flat partitions, which are mapped back to these parameters.
+        lr: AdamH learning rate.
+        adam_lr: learning rate of the Adam parameters (default: lr).
+        betas: Adam coefficients (default: (0.9, 0.95)).
+        eps: term added to the denominator (default: 1e-8).
+        max_grad_norm: separate global-norm clipping, 0 to disable (default: 0).
+        tensor_parallel_group: process group of tensor-parallel ranks.
+        pipe_parallel_group: process group of pipeline stages, for clipping.
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 1e-3,
+        adam_lr: Optional[float] = None,
+        betas: Tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        max_grad_norm: float = 0.0,
+        tensor_parallel_group=None,
+        pipe_parallel_group=None,
+    ):
+        if lr <= 0:
+            raise ValueError(f"Learning rate {lr} must be positive")
+        adam_lr = lr if adam_lr is None else adam_lr
+        if adam_lr < 0:
+            raise ValueError(f"Adam learning rate {adam_lr} must be non-negative")
+        if not (0 <= betas[0] < 1 and 0 <= betas[1] < 1):
+            raise ValueError(f"Betas {betas} must be in range [0, 1)")
+        if eps < 0:
+            raise ValueError(f"Epsilon {eps} must be non-negative")
+        if max_grad_norm < 0:
+            raise ValueError(f"max_grad_norm {max_grad_norm} must be non-negative")
+
+        defaults = dict(lr=lr, adam_lr_ratio=adam_lr / lr, betas=tuple(betas), eps=eps)
+        super().__init__(params, defaults)
+        self.max_grad_norm = max_grad_norm
+        if max_grad_norm > 0 and len(self.param_groups) > 1:
+            # ZeRO steps one param group at a time, so a global norm over groups
+            # can't be taken inside step()
+            raise ValueError(
+                "AdamH's max_grad_norm needs all parameters in one param group"
+            )
+        self.tensor_parallel_group = tensor_parallel_group
+        self.pipe_parallel_group = pipe_parallel_group
+        # Global norms of the AdamH and Adam gradients at the last step, before
+        # clipping (only set when max_grad_norm > 0)
+        self.grad_norms = None
+
+        # The model parameters, kept because DeepSpeed replaces them in param_groups
+        self._model_params = [p for g in self.param_groups for p in g["params"]]
+        self._block_base = {}
+        num_blocks = 0
+        for p in self._model_params:
+            row_blocks = getattr(p, "adamh_row_blocks", None)
+            if not row_blocks:
+                continue
+            self._check_row_blocks(p, row_blocks)
+            self._block_base[id(p)] = num_blocks
+            num_blocks += 1 + max(b for _, _, b in row_blocks)
+        if num_blocks == 0:
+            logging.warning(
+                "AdamH: no parameter has adamh_row_blocks, so every parameter "
+                "takes a plain Adam step"
+            )
+        self.num_blocks = num_blocks
+        self._layouts = {}
+        self._checked_zero_norms = False
+
+    @staticmethod
+    def _check_row_blocks(p, row_blocks):
+        if p.dim() < 2:
+            raise ValueError(f"AdamH blocks need a matrix, got shape {tuple(p.shape)}")
+        row = 0
+        for start, end, block in row_blocks:
+            if start != row or end <= start or block < 0:
+                raise ValueError(
+                    f"adamh_row_blocks {row_blocks} must cover the rows in order"
+                )
+            row = end
+        if row != p.shape[0]:
+            raise ValueError(
+                f"adamh_row_blocks {row_blocks} must cover all {p.shape[0]} rows"
+            )
+
+    def _tensor_parallel_rank(self):
+        group = self.tensor_parallel_group
+        if group is None or not torch.distributed.is_initialized():
+            return 0
+        return torch.distributed.get_rank(group=group)
+
+    def _fragments(self, tensor):
+        """(offset in tensor, numel, model param, offset in param) for each part of a
+        model parameter stored in tensor, with whether tensor is a DeepSpeed partition
+        and its data-parallel group."""
+        for p in self._model_params:
+            if p is tensor:
+                return [(0, p.numel(), p, 0)], False, None
+
+        fragments, dp_group = [], None
+        for p in self._model_params:
+            dp_group = getattr(p, "_dp_group", dp_group)
+            mapping = getattr(p, "_hp_mapping", None)
+            if mapping is None:
+                continue
+            hp = mapping.hp_fragment
+            if hp.untyped_storage().data_ptr() != tensor.untyped_storage().data_ptr():
+                continue
+            offset = hp.storage_offset() - tensor.storage_offset()
+            assert offset == mapping.hp_fragment_address.start
+            fragments.append((offset, hp.numel(), p, mapping.lp_fragment_address.start))
+        if dp_group is None:
+            raise RuntimeError(
+                "AdamH can't map an optimizer tensor back to model parameters. It "
+                "supports fp32 training without ZeRO, and DeepSpeed's BF16 and "
+                "ZeRO stage 1/2 optimizers."
+            )
+        return sorted(fragments, key=lambda f: f[0]), True, dp_group
+
+    def _layout(self, tensor):
+        layout = self._layouts.get(tensor)
+        if layout is not None:
+            return layout
+
+        fragments, partitioned, dp_group = self._fragments(tensor)
+        tp_rank = self._tensor_parallel_rank()
+        segments = []
+
+        def add(start, length, block, weight):
+            if length <= 0:
+                return
+            if segments and segments[-1][2:] == (block, weight):
+                last = segments[-1]
+                if last[0] + last[1] == start:
+                    segments[-1] = (last[0], last[1] + length, block, weight)
+                    return
+            segments.append((start, length, block, weight))
+
+        position = 0
+        for offset, numel, p, p_offset in fragments:
+            add(position, offset - position, -1, 0.0)  # alignment padding
+            # Count values another rank also holds only once: tensor-parallel copies
+            # on rank 0, and tied weights on the stage DeepSpeed's pipeline owns
+            replicated = getattr(p, "ds_pipe_replicated", False) or (
+                tp_rank > 0 and not getattr(p, "model_parallel", False)
+            )
+            weight = 0.0 if replicated else 1.0
+            row_blocks = getattr(p, "adamh_row_blocks", None)
+            if not row_blocks:
+                add(offset, numel, -1, weight)
+            else:
+                base = self._block_base[id(p)]
+                row_numel = p.numel() // p.shape[0]
+                for row_start, row_end, block in row_blocks:
+                    start = max(row_start * row_numel, p_offset)
+                    end = min(row_end * row_numel, p_offset + numel)
+                    add(offset + start - p_offset, end - start, base + block, weight)
+            position = offset + numel
+        add(position, tensor.numel() - position, -1, 0.0)
+
+        layout = _AdamHLayout(tensor, segments, self.num_blocks, partitioned, dp_group)
+        self._layouts[tensor] = layout
+        return layout
+
+    def _reduce(self, tensor, dp_group, pipe=False):
+        """Sum over tensor-parallel ranks, over DeepSpeed's data-parallel partitions
+        (dp_group, None when every rank holds whole parameters), and optionally over
+        pipeline stages."""
+        _all_reduce(tensor, self.tensor_parallel_group)
+        if pipe:
+            _all_reduce(tensor, self.pipe_parallel_group)
+        _all_reduce(tensor, dp_group)
+
+    @staticmethod
+    def _direction(state, beta1, beta2, eps):
+        step = state["step"]
+        m_hat = state["exp_avg"].view(-1) / (1 - beta1**step)
+        v_hat = state["exp_avg_sq"].view(-1) / (1 - beta2**step)
+        return m_hat.div_(v_hat.sqrt_().add_(eps))
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable] = None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        items = []
+        for group in self.param_groups:
+            for p in group["params"]:
+                grad = p.grad
+                if grad is None:
+                    grad = torch.zeros_like(p)
+                items.append((group, p, grad.view(-1), self._layout(p)))
+        if not items:
+            return loss
+        dp_groups = {layout.dp_group for _, _, _, layout in items}
+        assert len(dp_groups) == 1, "AdamH tensors span data-parallel groups"
+        dp_group = dp_groups.pop()
+        device = items[0][1].device
+
+        # Separate global norms of the AdamH and Adam gradients
+        clip = None
+        if self.max_grad_norm > 0:
+            sq = torch.zeros(2, dtype=torch.float64, device=device)
+            for _, _, grad, layout in items:
+                sums = layout.segment_sums(grad * grad) * layout.weight
+                # Masking with where, as boolean indexing would sync with the host
+                sq[0] += torch.where(layout.is_adamh, sums, 0).sum()
+                sq[1] += torch.where(layout.is_adamh, 0, sums).sum()
+            self._reduce(sq, dp_group, pipe=True)
+            self.grad_norms = sq.sqrt()
+            clip = torch.where(
+                self.grad_norms < self.max_grad_norm,
+                1.0,
+                self.max_grad_norm / self.grad_norms,
+            )
+
+        # Adam moments, and per-block ||p||^2, ||u||^2 and <p, u>
+        stats = torch.zeros(3, self.num_blocks + 1, dtype=torch.float64, device=device)
+        for group, p, grad, layout in items:
+            beta1, beta2 = group["betas"]
+            state = self.state[p]
+            if len(state) == 0:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            state["step"] += 1
+            if clip is not None:
+                scale = torch.where(layout.is_adamh, clip[0], clip[1])
+                grad = grad * layout.expand(scale.to(grad.dtype))
+            state["exp_avg"].view(-1).mul_(beta1).add_(grad, alpha=1 - beta1)
+            state["exp_avg_sq"].view(-1).mul_(beta2).addcmul_(
+                grad, grad, value=1 - beta2
+            )
+            if self.num_blocks == 0:
+                continue
+            u = self._direction(state, beta1, beta2, group["eps"])
+            flat = p.view(-1)
+            sums = torch.stack(
+                [
+                    layout.segment_sums(flat * flat),
+                    layout.segment_sums(u * u),
+                    layout.segment_sums(flat * u),
+                ]
+            )
+            stats.index_add_(1, layout.block_index, sums * layout.weight)
+        self._reduce(stats, dp_group)
+        p_sq, u_sq, p_dot_u = stats
+        p_norm = p_sq.sqrt()
+
+        if not self._checked_zero_norms and self.num_blocks > 0:
+            self._checked_zero_norms = True
+            # Blocks this step moves (ZeRO steps one param group at a time)
+            stepped = u_sq[:-1] > 0
+            if bool((stepped & (p_sq[:-1] == 0)).any()):
+                logging.warning(
+                    "AdamH: some matrices have zero norm, so they stay at zero"
+                )
+
+        # p <- s * (p - c * u) in AdamH blocks, p <- p - adam_lr * u elsewhere
+        for group, p, _, layout in items:
+            beta1, beta2 = group["betas"]
+            u = self._direction(self.state[p], beta1, beta2, group["eps"])
+            c = group["lr"] * p_norm / u_sq.sqrt().clamp_min(_ADAMH_NORM_FLOOR)
+            new_sq = (p_sq - 2 * c * p_dot_u + c * c * u_sq).clamp_min(0)
+            s = p_norm / new_sq.sqrt().clamp_min(_ADAMH_NORM_FLOOR)
+            adam_lr = group["lr"] * group["adam_lr_ratio"]
+            s_seg, c_seg = s[layout.block_index], c[layout.block_index]
+            scale = torch.where(layout.is_adamh, s_seg, 1.0).to(p.dtype)
+            step_size = torch.where(layout.is_adamh, c_seg * s_seg, adam_lr)
+            flat = p.view(-1)
+            flat.mul_(layout.expand(scale))
+            flat.addcmul_(u, layout.expand(step_size.to(p.dtype)), value=-1)
 
         return loss
