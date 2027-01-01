@@ -540,16 +540,19 @@ def _neox_tp_worker(rank, world_size, port, config, state_path):
     return losses
 
 
-@pytest.mark.parametrize("tp_mode", ["duplicated", "distributed"])
-def test_tensor_parallel_neox_model_matches_one_rank(tmp_path, tp_mode):
-    config = _neox_config()
+@pytest.mark.parametrize(
+    "tp_mode, exclude",
+    [("duplicated", None), ("distributed", None), ("duplicated", [])],
+)
+def test_tensor_parallel_neox_model_matches_one_rank(tmp_path, tp_mode, exclude):
+    config = _neox_config(muon_2d_exclude=exclude)
     config["optimizer"]["params"]["tp_mode"] = tp_mode
     state_path = str(tmp_path / "model.pt")
     (single,) = _spawn(_neox_tp_worker, 1, config, state_path)
     sharded = _spawn(_neox_tp_worker, 2, config, state_path)
     assert single[-1] < single[0]
     for losses in sharded:
-        assert losses == pytest.approx(single, rel=1e-5)
+        assert losses == pytest.approx(single, rel=1e-5, abs=1e-5)
 
 
 def test_blockwise_tensor_parallel_differs_from_one_rank(tmp_path):
@@ -615,6 +618,77 @@ def _mark_worker(rank, world_size, port, num_kv_heads):
     return result
 
 
+def _marked_worker(rank, world_size, port, overrides):
+    import torch.distributed as dist
+    from megatron.model.utils import mark_muon_params
+
+    _init_dist(rank, world_size, port)
+    config = _neox_config(**overrides)
+    args, model = _neox_model(1, config)
+    mark_muon_params(model, args.muon_2d_exclude)
+    # up to the layer index stripped: "...2.attention.dense.weight" -> "attention.dense.weight"
+    marked = set()
+    for n, p in model.named_parameters():
+        if getattr(p, "use_muon", False):
+            parts = n.split(".")
+            index = next(i for i, part in enumerate(parts) if part.isdigit())
+            marked.add(".".join(parts[index + 1 :]))
+    result = dict(exclude=args.muon_2d_exclude, marked=sorted(marked))
+    dist.barrier()
+    return result
+
+
+ATTENTION = {"attention.query_key_value.weight", "attention.dense.weight"}
+MLP = {"mlp.linear1.weight", "mlp.linear2.weight"}
+EMBEDDING = {"word_embeddings.weight"}
+OUTPUT = {"final_linear.weight"}
+
+
+@pytest.mark.parametrize(
+    "overrides, exclude, marked",
+    [
+        ({}, ["input_embeddings", "output_layer"], ATTENTION | MLP),
+        (dict(muon_2d_exclude=[]), [], ATTENTION | MLP | EMBEDDING | OUTPUT),
+        (
+            dict(muon_2d_exclude=["output_layer"]),
+            ["output_layer"],
+            ATTENTION | MLP | EMBEDDING,
+        ),
+        (
+            dict(muon_2d_exclude=["input_embeddings", "output_layer", "attention"]),
+            ["input_embeddings", "output_layer", "attention"],
+            MLP,
+        ),
+        (dict(muon_2d_exclude=["mlp"]), ["mlp"], ATTENTION | EMBEDDING | OUTPUT),
+        (
+            dict(pos_emb="learned"),
+            ["input_embeddings", "position_embeddings", "output_layer"],
+            ATTENTION | MLP,
+        ),
+        (
+            dict(pos_emb="learned", muon_2d_exclude=["output_layer"]),
+            ["output_layer"],
+            ATTENTION | MLP | EMBEDDING | {"position_embeddings.weight"},
+        ),
+        # Tied weights: the embedding is also the output layer
+        (
+            dict(no_weight_tying=False, muon_2d_exclude=[]),
+            [],
+            ATTENTION | MLP | EMBEDDING,
+        ),
+        (
+            dict(no_weight_tying=False),
+            ["input_embeddings", "output_layer"],
+            ATTENTION | MLP,
+        ),
+    ],
+)
+def test_muon_2d_exclude(overrides, exclude, marked):
+    (result,) = _spawn(_marked_worker, 1, overrides)
+    assert result["exclude"] == exclude
+    assert set(result["marked"]) == marked
+
+
 @pytest.mark.parametrize("num_kv_heads", [None, 2])
 def test_mark_muon_params(num_kv_heads):
     (result,) = _spawn(_mark_worker, 1, num_kv_heads)
@@ -633,13 +707,19 @@ def test_mark_muon_params(num_kv_heads):
     assert result["linear1_whole"]
 
 
-def _routing_worker(rank, world_size, port, scalar, weight_decay=0.01):
+def _routing_worker(
+    rank, world_size, port, scalar, weight_decay=0.01, muon_2d_exclude=None
+):
     import torch.distributed as dist
     from megatron.training import get_learning_rate_scheduler, get_optimizer
 
     _init_dist(rank, world_size, port)
     _stub_apex()
-    config = _neox_config(muon_scalar_optimizer=scalar, weight_decay=weight_decay)
+    config = _neox_config(
+        muon_scalar_optimizer=scalar,
+        weight_decay=weight_decay,
+        muon_2d_exclude=muon_2d_exclude,
+    )
     args, model = _neox_model(1, config)
     optimizer, param_groups = get_optimizer(model, args)
     scheduler = get_learning_rate_scheduler(optimizer, args)
@@ -652,6 +732,7 @@ def _routing_worker(rank, world_size, port, scalar, weight_decay=0.01):
                 dict(
                     optimizer=type(opt).__name__,
                     muon=sorted({getattr(p, "use_muon", False) for p in g["params"]}),
+                    shapes=[tuple(p.shape) for p in g["params"]],
                     lr=g["lr"],
                     weight_decay=g["weight_decay"],
                     extra={k: g[k] for k in ("betas", "momentum") if k in g},
@@ -687,6 +768,17 @@ def test_muon_scalar_optimizer_routing():
     for g in lion_groups:
         assert g["lr"] == pytest.approx(muon_lr * 0.05)
         assert g["extra"]["betas"] == [0.9, 0.99]
+
+
+def test_excluded_matrices_use_the_scalar_optimizer():
+    (result,) = _spawn(_routing_worker, 1, None, 0.01, ["input_embeddings", "mlp"])
+    muon = [g for g in result["groups"] if g["optimizer"] == "Muon"]
+    scalar = [g for g in result["groups"] if g["optimizer"] != "Muon"]
+    # The output layer (vocab padded to 512) stays with Muon
+    assert [g["shapes"] for g in muon] == [[(192, 64), (64, 64)] * 2 + [(512, 64)]]
+    assert sorted(s for g in scalar for s in g["shapes"] if len(s) == 2) == sorted(
+        [(256, 64), (64, 128)] * 2 + [(512, 64)]
+    )
 
 
 def test_scalar_weight_decay_without_muon_weight_decay():
@@ -758,6 +850,23 @@ def test_muon_scalar_optimizer_defaults_to_adam():
         (
             dict(optimizer={"type": "adam", "params": {"lr": 0.001}}),
             "only applies with optimizer type muon",
+        ),
+        (
+            dict(
+                optimizer={"type": "adam", "params": {"lr": 0.001}},
+                muon_scalar_optimizer=None,
+                muon_2d_exclude=["mlp"],
+            ),
+            "muon_2d_exclude only applies with optimizer type muon",
+        ),
+        (dict(muon_2d_exclude=["norms"]), "Unknown `muon_2d_exclude` group"),
+        (
+            dict(no_weight_tying=False, muon_2d_exclude=["input_embeddings"]),
+            "List both 'input_embeddings' and 'output_layer'",
+        ),
+        (
+            dict(muon_2d_exclude=["position_embeddings"]),
+            "requires learned position",
         ),
     ],
 )

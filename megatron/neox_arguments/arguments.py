@@ -369,6 +369,22 @@ WEIGHT_DECAY_EXCLUDE_GROUPS = (
     "non_matrix",
 )
 
+MUON_2D_EXCLUDE_GROUPS = (
+    "input_embeddings",
+    "position_embeddings",
+    "output_layer",
+    "attention",
+    "mlp",
+)
+
+
+def default_muon_2d_exclude(pos_emb):
+    """The matrices Megatron-LM leaves out of Muon: embeddings and the output layer."""
+    exclude = ["input_embeddings", "output_layer"]
+    if pos_emb in ("learned", "rpe"):
+        exclude.insert(1, "position_embeddings")
+    return exclude
+
 
 def _validate_weight_decay_args(
     weight_decay,
@@ -1404,6 +1420,8 @@ class NeoXArgs(*BASE_CLASSES):
                 "lr": opt_params["params"].get("lr", OPT_PARAMS_DEFAULTS["lr"]),
             }
         )
+        if self.optimizer_type.lower() == "muon" and self.muon_2d_exclude is None:
+            self.update_value("muon_2d_exclude", default_muon_2d_exclude(self.pos_emb))
 
         if self.optimizer_type.lower() == "onebitadam":
             assert (
@@ -1723,6 +1741,31 @@ class NeoXArgs(*BASE_CLASSES):
                 + " or ".join(moved)
                 + "; set the scalar optimizer's in muon_scalar_optimizer"
             )
+        exclude = self.muon_2d_exclude
+        if not isinstance(exclude, list):
+            raise ValueError("muon_2d_exclude must be a list of group names")
+        unknown = [group for group in exclude if group not in MUON_2D_EXCLUDE_GROUPS]
+        if unknown:
+            raise ValueError(
+                f"Unknown `muon_2d_exclude` group(s) {unknown}; choose from "
+                + ", ".join(repr(group) for group in MUON_2D_EXCLUDE_GROUPS)
+                + "."
+            )
+        if not self.no_weight_tying and ("input_embeddings" in exclude) != (
+            "output_layer" in exclude
+        ):
+            raise ValueError(
+                "With tied embeddings (`no_weight_tying: false`) the input embedding "
+                "and the output layer are the same tensor, so leaving one out of Muon "
+                "leaves out the other. List both 'input_embeddings' and "
+                "'output_layer' in `muon_2d_exclude`, or neither."
+            )
+        if "position_embeddings" in exclude and self.pos_emb not in ("learned", "rpe"):
+            raise ValueError(
+                "`muon_2d_exclude: ['position_embeddings']` requires learned position "
+                f"parameters (`pos_emb: learned` or `rpe`), but `pos_emb` is "
+                f"{self.pos_emb!r}."
+            )
         scalar = self.muon_scalar_optimizer
         if scalar is not None:
             if not isinstance(scalar, dict) or set(scalar) - {"type", "params"}:
@@ -1819,11 +1862,13 @@ class NeoXArgs(*BASE_CLASSES):
             self._validate_parameterization()
         if self.optimizer_type.lower() == "muon":
             self._validate_muon()
-        elif self.muon_scalar_optimizer is not None:
-            raise ValueError(
-                "muon_scalar_optimizer only applies with optimizer type muon, not "
-                f"{self.optimizer_type}"
-            )
+        else:
+            for name in ("muon_scalar_optimizer", "muon_2d_exclude"):
+                if getattr(self, name) is not None:
+                    raise ValueError(
+                        f"{name} only applies with optimizer type muon, not "
+                        f"{self.optimizer_type}"
+                    )
 
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:

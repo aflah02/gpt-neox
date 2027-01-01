@@ -1066,7 +1066,7 @@ def _get_muon_optimizer(model, neox_args, param_groups):
     from .model.utils import _is_weight_decay_exempt, mark_muon_params
     from .optimizers import MultiOptimizer
 
-    mark_muon_params(model)
+    mark_muon_params(model, neox_args.muon_2d_exclude)
     scalar = neox_args.muon_scalar_optimizer or {"type": "adam", "params": {}}
     scalar_params = dict(scalar.get("params") or {})
     scalar_lr = scalar_params.pop("lr", neox_args.lr)

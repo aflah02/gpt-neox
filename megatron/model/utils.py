@@ -24,7 +24,7 @@ from types import GeneratorType
 import torch.distributed as dist
 
 import importlib
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, Optional
 
 
 NORM_MODULES = (
@@ -96,39 +96,50 @@ def get_params_for_weight_decay_optimization(module: Any, neox_args: Any):
     return weight_decay_params, no_weight_decay_params
 
 
-def mark_muon_params(module: Any):
+def mark_muon_params(module: Any, exclude: Optional[Iterable[str]] = None):
     """Set use_muon on the matrices Muon optimizes, and qkv_split_shapes on fused QKV.
 
-    As in Megatron-LM, every 2D linear weight uses Muon except the embedding and the
-    output layer; the rest (embeddings, output layer, norms, biases) use
-    muon_scalar_optimizer. The gated
-    MLP's fused first layer is one matrix, as Megatron's fc1 is. qkv_split_shapes follows
-    Megatron: this rank's rows are groups of sum(qkv_split_shapes) rows, split into Q, K
-    and V, which NeoX stores as [head, (Q, K, V), head_dim] rows without GQA and as
-    [Q; K; V] with it.
+    The candidates are the weights of linear and embedding layers (not soft prompts);
+    a candidate is left out if it belongs to any group in exclude (see the
+    muon_2d_exclude arg): input_embeddings, position_embeddings and output_layer, as
+    tagged for weight_decay_exclude, or attention and mlp. None (the default) leaves
+    out the embeddings and output layer, as Megatron-LM does. The rest use
+    muon_scalar_optimizer. The gated MLP's fused first layer is one matrix, as
+    Megatron's fc1 is. qkv_split_shapes follows Megatron: this rank's rows are groups
+    of sum(qkv_split_shapes) rows, split into Q, K and V, which NeoX stores as
+    [head, (Q, K, V), head_dim] rows without GQA and as [Q; K; V] with it.
     """
-    from megatron.model.transformer import ParallelLinear, ParallelSelfAttention
-    from megatron.model.word_embeddings import Embedding, SoftEmbedding
+    from megatron.model.transformer import ParallelMLP, ParallelSelfAttention
 
-    excluded_types = (
-        Embedding,
-        SoftEmbedding,
+    if exclude is None:
+        exclude = ("input_embeddings", "position_embeddings", "output_layer")
+    exclude = set(exclude)
+    groups = {}
+    for group, types in (
+        ("attention", ParallelSelfAttention),
+        ("mlp", ParallelMLP),
+    ):
+        for m in module.modules():
+            if isinstance(m, types):
+                for p in m.parameters():
+                    groups.setdefault(id(p), set()).add(group)
+
+    candidate_types = (
+        mpu.ColumnParallelLinear,
+        mpu.RowParallelLinear,
+        torch.nn.Linear,
         mpu.VocabParallelEmbedding,
         torch.nn.Embedding,
-        ParallelLinear,
     )
-    linear_types = (mpu.ColumnParallelLinear, mpu.RowParallelLinear, torch.nn.Linear)
-    excluded = {
-        id(p)
-        for m in module.modules()
-        if isinstance(m, excluded_types)
-        for p in m.parameters()
-    }
     for m in module.modules():
-        if not isinstance(m, linear_types) or id(m.weight) in excluded:
+        if not isinstance(m, candidate_types):
             continue
-        if m.weight.requires_grad and m.weight.dim() == 2:
-            m.weight.use_muon = True
+        weight = m.weight
+        if not weight.requires_grad or weight.dim() != 2:
+            continue
+        roles = set(getattr(weight, "_weight_decay_groups", ()))
+        roles |= groups.get(id(weight), set())
+        weight.use_muon = not (roles & exclude)
 
     for m in module.modules():
         if not isinstance(m, ParallelSelfAttention):

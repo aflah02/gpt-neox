@@ -1032,22 +1032,48 @@ Optimizer Arguments
 
     Type of optimizer to use. Choose from ['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion', 'muon']
     NOTE: sgd will use MuSGD from Mup. Mup must be enabled for this optimizer.
-    'muon' is Muon ported from NVIDIA's Emerging-Optimizers and Megatron-LM, for the 2D
-    linear weights except the embedding and output layer; the other parameters use
-    muon_scalar_optimizer. Its optimizer params follow Megatron's defaults: lr,
-    momentum (0.95), nesterov (false), split_qkv (true), fp32_matmul_prec ("medium"),
-    coefficient_type ("quintic"), num_ns_steps (5), scale_mode ("spectral"),
-    extra_scale_factor (1.0), tp_mode ("duplicated", or "distributed" or "blockwise")
-    and dp_bucket_size; it takes weight_decay. It needs parameterization: sp, fp32 or
+    'muon' is Muon ported from NVIDIA's Emerging-Optimizers and Megatron-LM, for the
+    matrices that muon_2d_exclude doesn't leave out (by default the linear weights
+    other than the output layer); the other parameters use muon_scalar_optimizer.
+    Its optimizer params follow Megatron's defaults: lr, momentum (0.95), nesterov
+    (false), split_qkv (true), fp32_matmul_prec ("medium"), coefficient_type
+    ("quintic"), num_ns_steps (5), scale_mode ("spectral"), extra_scale_factor (1.0),
+    tp_mode ("duplicated", or "distributed" or "blockwise") and dp_bucket_size; it
+    takes weight_decay. It needs parameterization: sp, fp32 or
     bf16, and ZeRO stage 0-2 without offload, and it doesn't support MoE or Transformer
     Engine layers.
+
+- **muon_2d_exclude**: typing.Optional[list]
+
+    Default = None
+
+    With optimizer type muon, groups of matrices to leave out of Muon; they use
+    muon_scalar_optimizer instead. The candidates are the weights of linear and
+    embedding layers. The default, as in Megatron-LM, is
+    `["input_embeddings", "output_layer"]`, plus `"position_embeddings"` with
+    `pos_emb: learned` or `rpe`. An explicit list replaces the default. A matrix is
+    left out if it matches any selected group.
+
+    - `input_embeddings` selects token and token-type embedding tables.
+    - `position_embeddings` selects learned absolute position embeddings (`pos_emb: learned`)
+      and relative-position bias tables (`pos_emb: rpe`).
+    - `output_layer` selects the final output projection or reward-model head.
+    - `attention` selects the attention QKV and output projections.
+    - `mlp` selects the MLP input and output projections.
+
+    With tied weights (`no_weight_tying: false`), the input embedding and output layer
+    share one tensor: list both `input_embeddings` and `output_layer`, or neither. An
+    empty list (`[]`) gives every candidate matrix to Muon. Norms, biases and other
+    non-matrix parameters always use muon_scalar_optimizer. Only allowed with
+    optimizer type muon.
 
 - **muon_scalar_optimizer**: dict
 
     Default = None
 
     With optimizer type muon, the optimizer for the parameters Muon doesn't take
-    (embeddings, the output layer, norms and biases), as {"type": ..., "params": {...}}
+    (by default embeddings, the output layer, norms and biases; see muon_2d_exclude),
+    as {"type": ..., "params": {...}}
     like the optimizer arg. type is "adam" (default), "lion" or "sgd", built as NeoX
     builds that optimizer type. params are that optimizer's constructor args, plus:
     lr (default: the optimizer lr), which follows the same schedule scaled by
