@@ -803,15 +803,29 @@ class NeoXArgsOptimizer(NeoXArgsTemplate):
     """
     Type of optimizer to use. Choose from ['adam', 'onebitadam', 'cpu_adam', 'cpu_torch_adam', 'sm3', 'madgrad_wd', 'sgd', 'lion', 'muon']
     NOTE: sgd will use MuSGD from Mup. Mup must be enabled for this optimizer.
-    'muon' is Muon ported from NVIDIA's Emerging-Optimizers and Megatron-LM. The 2D linear
-    weights, except the embedding and output layer, take the Muon step; the other
-    parameters take an AdamW step at the same lr and weight decay. Its optimizer params
-    follow Megatron's defaults: lr, momentum (0.95), nesterov (false), betas and eps (for
-    AdamW; 0.9, 0.999 and 1e-8), split_qkv (true), fp32_matmul_prec ("medium"),
+    'muon' is Muon ported from NVIDIA's Emerging-Optimizers and Megatron-LM, for the 2D
+    linear weights except the embedding and output layer; the other parameters use
+    muon_scalar_optimizer. Its optimizer params follow Megatron's defaults: lr,
+    momentum (0.95), nesterov (false), split_qkv (true), fp32_matmul_prec ("medium"),
     coefficient_type ("quintic"), num_ns_steps (5), scale_mode ("spectral"),
     extra_scale_factor (1.0), tp_mode ("duplicated", or "distributed" or "blockwise")
-    and dp_bucket_size. It needs parameterization: sp, fp32 or bf16, and ZeRO stage 0-2
-    without offload, and it doesn't support MoE or Transformer Engine layers.
+    and dp_bucket_size; it takes weight_decay. It needs parameterization: sp, fp32 or
+    bf16, and ZeRO stage 0-2 without offload, and it doesn't support MoE or Transformer
+    Engine layers.
+    """
+
+    muon_scalar_optimizer: dict = None
+    """
+    With optimizer type muon, the optimizer for the parameters Muon doesn't take
+    (embeddings, the output layer, norms and biases), as {"type": ..., "params": {...}}
+    like the optimizer arg. type is "adam" (default), "lion" or "sgd", built as NeoX
+    builds that optimizer type. params are that optimizer's constructor args, plus:
+    lr (default: the optimizer lr), which follows the same schedule scaled by
+    lr / optimizer lr, so its minimum is min_lr scaled the same way; and weight_decay
+    (default: weight_decay), for the parameters weight_decay_exclude doesn't exempt,
+    even when Muon's weight_decay is 0. Left unset, it is
+    Adam with its default betas (0.9, 0.999) and eps (1e-8) at the Muon lr and
+    weight_decay, as in Megatron-LM. Only allowed with optimizer type muon.
     """
 
     use_bnb_optimizer: bool = False

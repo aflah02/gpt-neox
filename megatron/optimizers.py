@@ -495,3 +495,70 @@ class Lion(Optimizer):
                 )
 
         return loss
+
+
+class MultiOptimizer(Optimizer):
+    """Several optimizers presented to DeepSpeed as one, each stepping its own param
+    groups.
+
+    The param groups are the inner optimizers' own group dicts, so DeepSpeed's BF16
+    and ZeRO 1/2 optimizers, which flatten each group and replace its params with a
+    flat partition, change them for the inner optimizers too, and ZeRO's one-group-at-a-
+    time steps reach the right optimizer. A group must belong to one inner optimizer.
+    The inner optimizers share one state dict (keyed by their own tensors), so
+    state_dict() and load_state_dict() cover all of them.
+
+    Arguments:
+        optimizers: the inner optimizers; each param group is stepped by the one that
+            holds it.
+    """
+
+    def __init__(self, optimizers):
+        self.optimizers = list(optimizers)
+        param_groups = [g for opt in self.optimizers for g in opt.param_groups]
+        super().__init__(param_groups, {})
+        assert all(
+            a is b for a, b in zip(self.param_groups, param_groups)
+        ), "torch.optim.Optimizer copied the param group dicts"
+        self._link()
+
+    def _link(self):
+        """Point the inner optimizers at this optimizer's group dicts and state."""
+        self._owner = {}
+        groups = iter(self.param_groups)
+        for opt in self.optimizers:
+            opt.param_groups = [next(groups) for _ in opt.param_groups]
+            for g in opt.param_groups:
+                self._owner[id(g)] = opt
+            for p, s in opt.state.items():
+                self.state.setdefault(p, s)
+            opt.state = self.state
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        # ZeRO may have narrowed self.param_groups to one group for this call
+        for opt in self.optimizers:
+            groups = [g for g in self.param_groups if self._owner[id(g)] is opt]
+            if not groups:
+                continue
+            all_groups, opt.param_groups = opt.param_groups, groups
+            try:
+                opt.step()
+            finally:
+                opt.param_groups = all_groups
+        return loss
+
+    def load_state_dict(self, state_dict):
+        # torch replaces the group dicts and state; copy the loaded values back into the
+        # dicts the inner optimizers (and DeepSpeed) hold
+        groups = self.param_groups
+        super().load_state_dict(state_dict)
+        for old, new in zip(groups, self.param_groups):
+            old.update(new)
+        self.param_groups = groups
+        for opt in self.optimizers:
+            opt.state = self.state

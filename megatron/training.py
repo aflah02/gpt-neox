@@ -958,6 +958,189 @@ def get_model(neox_args, use_cache=False):
         raise ValueError("Must be using deepspeed to run neox")
 
 
+def _build_optimizer(
+    optimizer_type, optimizer_params, param_groups, neox_args, weight_decay
+):
+    """Build a NeoX optimizer of optimizer_type for param_groups, with optimizer_params
+    and weight_decay as the default weight decay."""
+    optimizer_type = optimizer_type.lower()
+    if optimizer_type in ["cpu_adam", "cpu_torch_adam"]:
+        if optimizer_type == "cpu_torch_adam":
+            cpu_adam_optimizer = torch.optim.Adam
+        else:
+            from deepspeed.ops.adam import DeepSpeedCPUAdam
+
+            cpu_adam_optimizer = DeepSpeedCPUAdam
+        optimizer = cpu_adam_optimizer(
+            param_groups,
+            weight_decay=weight_decay,
+            **optimizer_params,
+        )
+    elif optimizer_type == "onebitadam":
+        assert neox_args.deepspeed
+        optimizer = None
+        # onebitadam needs to be instantiated within the deepspeed engine to work :|
+    elif optimizer_type == "sm3":
+        from .optimizers import SM3
+
+        optimizer = SM3(param_groups, **optimizer_params)
+    elif optimizer_type == "madgrad_wd":
+        from .optimizers import madgrad_wd
+
+        optimizer = madgrad_wd(
+            param_groups,
+            weight_decay=weight_decay,
+            **optimizer_params,
+        )
+    elif optimizer_type == "lion":
+        # if we want the deepspeed zero lion...megatron lion will throw DeepSpeed Error
+        if neox_args.zero_optimization["stage"] != 0:
+            from deepspeed.ops.lion import FusedLion
+
+            lion_optimizer = FusedLion
+        # if not zero
+        else:
+            from .optimizers import Lion
+
+            lion_optimizer = Lion
+
+        optimizer = lion_optimizer(
+            param_groups,
+            weight_decay=weight_decay,
+            **optimizer_params,
+        )
+    elif optimizer_type == "adam":
+        # Use Adam
+        if neox_args.use_bnb_optimizer:
+            try:
+                import bitsandbytes as bnb
+
+                adam_optimizer = bnb.optim.Adam8bit
+            except ModuleNotFoundError:
+                print(
+                    "Please install bitsandbytes following https://github.com/facebookresearch/bitsandbytes."
+                )
+                raise Exception
+        else:
+            try:
+                # default to apex as it's slightly faster
+                from apex.optimizers import FusedAdam as Adam
+            except ImportError:
+                # if apex isn't installed, use deepspeed's FusedAdam
+                print(
+                    "WARNING: APEX not installed - defaulting to deepspeed's fused adam"
+                )
+                from deepspeed.ops.adam import FusedAdam as Adam
+            adam_optimizer = Adam
+        optimizer = adam_optimizer(
+            param_groups,
+            weight_decay=weight_decay,
+            **optimizer_params,
+        )
+    elif optimizer_type == "sgd":
+        optimizer = torch.optim.SGD(
+            param_groups,
+            weight_decay=weight_decay,
+            **optimizer_params,
+        )
+    else:
+        raise ValueError(f"Optimizer type {optimizer_type} not recognized")
+
+    return optimizer
+
+
+def _get_muon_optimizer(model, neox_args, param_groups):
+    """Muon for the matrices mark_muon_params marks, and muon_scalar_optimizer (Adam by
+    default) for the other parameters.
+
+    Muon and scalar parameters go in separate param groups, so DeepSpeed flattens them
+    separately and each optimizer sees only its own parameters. Each optimizer decays
+    the parameters weight_decay_exclude doesn't exempt, Muon by weight_decay and the
+    scalar optimizer by its own weight_decay. The scalar groups follow the scheduler at
+    muon_scalar_optimizer's lr / lr through lr_scale.
+
+    Returns:
+        The optimizer and its param groups.
+    """
+    from .muon import Muon
+    from .model.utils import _is_weight_decay_exempt, mark_muon_params
+    from .optimizers import MultiOptimizer
+
+    mark_muon_params(model)
+    scalar = neox_args.muon_scalar_optimizer or {"type": "adam", "params": {}}
+    scalar_params = dict(scalar.get("params") or {})
+    scalar_lr = scalar_params.pop("lr", neox_args.lr)
+    scalar_weight_decay = scalar_params.pop("weight_decay", neox_args.weight_decay)
+
+    exclude = set(neox_args.weight_decay_exclude or ())
+    exempt = set()
+    for full_name, param in model.named_parameters():
+        owner, _, name = full_name.rpartition(".")
+        if _is_weight_decay_exempt(model.get_submodule(owner), name, param, exclude):
+            exempt.add(id(param))
+    params = list({id(p): p for g in param_groups for p in g["params"]}.values())
+
+    def groups(params, weight_decay, **extra):
+        decay = [p for p in params if weight_decay and id(p) not in exempt]
+        rest = [p for p in params if not (weight_decay and id(p) not in exempt)]
+        return [
+            g
+            for g in (
+                {
+                    "params": decay,
+                    "weight_decay": weight_decay,
+                    "name": "weight_decay_params",
+                    **extra,
+                },
+                {
+                    "params": rest,
+                    "weight_decay": 0.0,
+                    "name": "no_weight_decay_params",
+                    **extra,
+                },
+            )
+            if g["params"]
+        ]
+
+    muon_groups = groups(
+        [p for p in params if getattr(p, "use_muon", False)], neox_args.weight_decay
+    )
+    scalar_groups = groups(
+        [p for p in params if not getattr(p, "use_muon", False)],
+        scalar_weight_decay,
+        lr_scale=scalar_lr / neox_args.lr,
+    )
+
+    if neox_args.zero_optimization["stage"] != 0:
+        # DeepSpeed's ZeRO lists only its own optimizers as supported
+        neox_args.deepspeed_extra_args = {
+            **(neox_args.deepspeed_extra_args or {}),
+            "zero_allow_untested_optimizer": True,
+        }
+    optimizers = []
+    if muon_groups:
+        optimizers.append(
+            Muon(
+                muon_groups,
+                weight_decay=neox_args.weight_decay,
+                tensor_parallel_group=mpu.get_model_parallel_group(),
+                **neox_args.optimizer["params"],
+            )
+        )
+    if scalar_groups:
+        optimizers.append(
+            _build_optimizer(
+                scalar["type"],
+                {**scalar_params, "lr": scalar_lr},
+                scalar_groups,
+                neox_args,
+                scalar_weight_decay,
+            )
+        )
+    optimizer = optimizers[0] if len(optimizers) == 1 else MultiOptimizer(optimizers)
+    return optimizer, muon_groups + scalar_groups
+
+
 def get_optimizer(model, neox_args, dummy=False):
     """Set up the optimizer."""
     if neox_args.no_load_optim and neox_args.deepspeed:
@@ -1002,103 +1185,16 @@ def get_optimizer(model, neox_args, dummy=False):
         param_groups = param_groups[:1]
         param_groups[0]["params"] = param_groups[0]["params"][:1]
 
-    if neox_args.optimizer_type.lower() in ["cpu_adam", "cpu_torch_adam"]:
-        if neox_args.optimizer_type.lower() == "cpu_torch_adam":
-            cpu_adam_optimizer = torch.optim.Adam
-        else:
-            from deepspeed.ops.adam import DeepSpeedCPUAdam
-
-            cpu_adam_optimizer = DeepSpeedCPUAdam
-        optimizer = cpu_adam_optimizer(
-            param_groups,
-            weight_decay=neox_args.weight_decay,
-            **neox_args.optimizer["params"],
-        )
-    elif neox_args.optimizer_type.lower() == "onebitadam":
-        assert neox_args.deepspeed
-        optimizer = None
-        # onebitadam needs to be instantiated within the deepspeed engine to work :|
-    elif neox_args.optimizer_type.lower() == "sm3":
-        from .optimizers import SM3
-
-        optimizer = SM3(param_groups, **neox_args.optimizer["params"])
-    elif neox_args.optimizer_type.lower() == "madgrad_wd":
-        from .optimizers import madgrad_wd
-
-        optimizer = madgrad_wd(
-            param_groups,
-            weight_decay=neox_args.weight_decay,
-            **neox_args.optimizer["params"],
-        )
-    elif neox_args.optimizer_type.lower() == "lion":
-        # if we want the deepspeed zero lion...megatron lion will throw DeepSpeed Error
-        if neox_args.zero_optimization["stage"] != 0:
-            from deepspeed.ops.lion import FusedLion
-
-            lion_optimizer = FusedLion
-        # if not zero
-        else:
-            from .optimizers import Lion
-
-            lion_optimizer = Lion
-
-        optimizer = lion_optimizer(
-            param_groups,
-            weight_decay=neox_args.weight_decay,
-            **neox_args.optimizer["params"],
-        )
-    elif neox_args.optimizer_type.lower() == "adam":
-        # Use Adam
-        if neox_args.use_bnb_optimizer:
-            try:
-                import bitsandbytes as bnb
-
-                adam_optimizer = bnb.optim.Adam8bit
-            except ModuleNotFoundError:
-                print(
-                    "Please install bitsandbytes following https://github.com/facebookresearch/bitsandbytes."
-                )
-                raise Exception
-        else:
-            try:
-                # default to apex as it's slightly faster
-                from apex.optimizers import FusedAdam as Adam
-            except ImportError:
-                # if apex isn't installed, use deepspeed's FusedAdam
-                print(
-                    "WARNING: APEX not installed - defaulting to deepspeed's fused adam"
-                )
-                from deepspeed.ops.adam import FusedAdam as Adam
-            adam_optimizer = Adam
-        optimizer = adam_optimizer(
-            param_groups,
-            weight_decay=neox_args.weight_decay,
-            **neox_args.optimizer["params"],
-        )
-    elif neox_args.optimizer_type.lower() == "muon":
-        from .muon import Muon
-        from .model.utils import mark_muon_params
-
-        mark_muon_params(model)
-        if neox_args.zero_optimization["stage"] != 0:
-            neox_args.deepspeed_extra_args = {
-                **(neox_args.deepspeed_extra_args or {}),
-                "zero_allow_untested_optimizer": True,
-            }
-        optimizer = Muon(
-            param_groups,
-            weight_decay=neox_args.weight_decay,
-            tensor_parallel_group=mpu.get_model_parallel_group(),
-            **neox_args.optimizer["params"],
-        )
-    elif neox_args.optimizer_type.lower() == "sgd":
-        optimizer = torch.optim.SGD(
-            param_groups,
-            weight_decay=neox_args.weight_decay,
-            **neox_args.optimizer["params"],
-        )
+    if neox_args.optimizer_type.lower() == "muon":
+        optimizer, param_groups = _get_muon_optimizer(model, neox_args, param_groups)
     else:
-        raise ValueError(f"Optimizer type {neox_args.optimizer_type} not recognized")
+        optimizer = _build_optimizer(
+            neox_args.optimizer_type,
+            neox_args.optimizer["params"],
+            param_groups,
+            neox_args,
+            neox_args.weight_decay,
+        )
 
     if neox_args.deepspeed:
         # fp16 wrapper is not required for DeepSpeed.

@@ -354,15 +354,13 @@ def get_muon_scale_factor(
 
 
 class _PartitionLayout:
-    """How the Muon matrices of one param group map onto this rank's flat partition,
-    when DeepSpeed's BF16 or ZeRO 1/2 optimizer hands the optimizer flat data-parallel
-    partitions instead of the parameters."""
+    """How the matrices of one param group map onto this rank's flat partition, when
+    DeepSpeed's BF16 or ZeRO 1/2 optimizer hands the optimizer a flat data-parallel
+    partition instead of the parameters."""
 
-    def __init__(self, partition, is_muon, buckets, dp_group):
-        self.partition = partition
-        self.is_muon = is_muon  # bool per element of the partition
-        # (global start, length, [(param, global offset)]) of runs of Muon matrices,
-        # each gathered across data-parallel ranks in one all-reduce
+    def __init__(self, partition, buckets, dp_group):
+        # (global start, length, [(param, global offset)]) of runs of matrices, each
+        # gathered across data-parallel ranks in one all-reduce
         self.buckets = buckets
         self.dp_group = dp_group
         self.numel = partition.numel()
@@ -370,30 +368,25 @@ class _PartitionLayout:
 
 
 class Muon(Optimizer):
-    """Muon with AdamW for the parameters Muon doesn't handle, ported from NVIDIA's
-    Emerging-Optimizers and Megatron-LM (TensorParallelMuon).
+    """Muon, ported from NVIDIA's Emerging-Optimizers and Megatron-LM
+    (TensorParallelMuon).
 
-    Matrices marked with ``use_muon`` take the Muon step: decoupled weight decay,
-    EMA momentum ``m = momentum * m + (1 - momentum) * g``, optional Nesterov
-    ``g + momentum * (m - g)``, Newton-Schulz orthogonalization, a scale given by
+    Every parameter must be a matrix marked with ``use_muon``; the others go to a
+    separate optimizer (see megatron.optimizers.MultiOptimizer and the
+    muon_scalar_optimizer arg). Each step applies decoupled weight decay, EMA momentum
+    ``m = momentum * m + (1 - momentum) * g``, optional Nesterov
+    ``g + momentum * (m - g)``, Newton-Schulz orthogonalization and a scale given by
     ``scale_mode`` times ``extra_scale_factor``, then ``p -= lr * update``. A matrix with
     ``qkv_split_shapes`` splits each group of ``sum(qkv_split_shapes)`` rows and
     orthogonalizes Q, K and V separately when ``split_qkv`` is set, as in Megatron.
-
-    All other parameters (embeddings, the output layer, norms and biases) take an AdamW
-    step with ``betas`` and ``eps``, at the same ``lr`` and group weight decay, as
-    Megatron's default scalar optimizer does.
 
     Tensor-parallel matrices (``partition_dim``) are orthogonalized as whole matrices
     with ``tp_mode`` "duplicated" (all-gather) or "distributed" (Gram all-reduce), or
     shard by shard with "blockwise". Under DeepSpeed's BF16 and ZeRO 1/2 optimizers,
     each matrix is rebuilt across data-parallel ranks before orthogonalizing, and every
     rank orthogonalizes every matrix, as in Megatron without its layer-wise distributed
-    optimizer.
-
-    The momentum and Adam's first moment share the state key ``exp_avg``, so the
-    optimizer keeps as much state as AdamW and DeepSpeed's checkpoint tools see the usual
-    keys.
+    optimizer. The momentum is stored as ``exp_avg``, a key DeepSpeed's checkpoint tools
+    know.
     """
 
     def __init__(
@@ -403,8 +396,6 @@ class Muon(Optimizer):
         momentum: float = 0.95,
         nesterov: bool = False,
         weight_decay: float = 0.01,
-        betas: Tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
         split_qkv: bool = True,
         fp32_matmul_prec: FP32MatmulPrecT = "medium",
         coefficient_type: NSCoeffT = "quintic",
@@ -421,10 +412,6 @@ class Muon(Optimizer):
             raise ValueError(f"Invalid weight_decay value: {weight_decay}")
         if not 0.0 <= momentum < 1.0:
             raise ValueError(f"Invalid momentum: {momentum}")
-        if not (0.0 <= betas[0] < 1.0 and 0.0 <= betas[1] < 1.0):
-            raise ValueError(f"Invalid betas: {betas}")
-        if eps < 0.0:
-            raise ValueError(f"Invalid epsilon value: {eps}")
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
         if coefficient_type not in _COEFFICIENT_SETS:
@@ -437,13 +424,7 @@ class Muon(Optimizer):
         if fp32_matmul_prec not in ("highest", "high", "medium"):
             raise ValueError(f"Invalid fp32_matmul_prec: {fp32_matmul_prec}")
 
-        defaults = dict(
-            lr=lr,
-            momentum=momentum,
-            weight_decay=weight_decay,
-            betas=tuple(betas),
-            eps=eps,
-        )
+        defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay)
         super().__init__(params, defaults)
         self.nesterov = nesterov
         self.split_qkv = split_qkv
@@ -456,6 +437,14 @@ class Muon(Optimizer):
         self.tensor_parallel_group = tensor_parallel_group
         self.dp_bucket_size = dp_bucket_size
 
+        for group in self.param_groups:
+            for p in group["params"]:
+                if not getattr(p, "use_muon", False) or p.dim() != 2:
+                    raise ValueError(
+                        "Muon takes only matrices marked with use_muon; got a parameter "
+                        f"of shape {tuple(p.shape)}. Give the others to another "
+                        "optimizer (see megatron.optimizers.MultiOptimizer)."
+                    )
         # The model parameters of each group, kept because DeepSpeed replaces them in
         # the (same) param group dicts with flat partitions
         self._group_params = {
@@ -464,21 +453,6 @@ class Muon(Optimizer):
         self._model_param_ids = {
             id(p) for group in self.param_groups for p in group["params"]
         }
-        for group in self.param_groups:
-            for p in group["params"]:
-                if getattr(p, "use_muon", False) and p.dim() != 2:
-                    raise ValueError(
-                        f"Muon needs 2D parameters, got shape {tuple(p.shape)}"
-                    )
-        if not any(
-            getattr(p, "use_muon", False)
-            for g in self.param_groups
-            for p in g["params"]
-        ):
-            logging.warning(
-                "Muon: no parameter has use_muon set, so every parameter takes an "
-                "AdamW step"
-            )
         self._layouts = {}
 
     # ----------------------------------------------------------------------------
@@ -545,11 +519,11 @@ class Muon(Optimizer):
         _hp_mapping."""
         if id(tensor) in self._model_param_ids:
             return None
-        params = self._group_params[id(group)]
         key = (id(group), tensor)
         if key in self._layouts:
             return self._layouts[key][1]
 
+        params = self._group_params[id(group)]
         dp_group = next(
             (p._dp_group for p in params if getattr(p, "_dp_group", None) is not None),
             None,
@@ -561,13 +535,11 @@ class Muon(Optimizer):
                 "stage 1/2 optimizers."
             )
         rank_start = _group_rank(dp_group) * tensor.numel()
-        is_muon = torch.zeros(tensor.numel(), dtype=torch.bool, device=tensor.device)
-        muon_params = [p for p in params if getattr(p, "use_muon", False)]
         offsets = torch.full(
-            (max(len(muon_params), 1),), -1, dtype=torch.int64, device=tensor.device
+            (len(params),), -1, dtype=torch.int64, device=tensor.device
         )
         storage = tensor.untyped_storage().data_ptr()
-        for i, p in enumerate(muon_params):
+        for i, p in enumerate(params):
             mapping = getattr(p, "_hp_mapping", None)
             if mapping is None:
                 continue
@@ -576,7 +548,6 @@ class Muon(Optimizer):
                 continue
             start = mapping.hp_fragment_address.start
             assert hp.storage_offset() - tensor.storage_offset() == start
-            is_muon[start : start + hp.numel()] = True
             offsets[i] = rank_start + start - mapping.lp_fragment_address.start
         # Each matrix's offset in the group's flat buffer, from a rank holding part of it
         if _group_size(dp_group) > 1:
@@ -584,27 +555,29 @@ class Muon(Optimizer):
                 offsets, op=torch.distributed.ReduceOp.MAX, group=dp_group
             )
         offsets = offsets.tolist()
-        assert all(o >= 0 for o in offsets[: len(muon_params)])
+        assert all(o >= 0 for o in offsets)
 
-        # Runs of nearby matrices, gathered together
+        # Runs of neighboring matrices, gathered together
         buckets = []
-        for offset, p in sorted(zip(offsets, muon_params), key=lambda x: x[0]):
+        for offset, p in sorted(zip(offsets, params), key=lambda x: x[0]):
             if buckets:
                 start, length, members = buckets[-1]
-                gap = offset - (start + length)
-                if gap < p.numel() and length + gap + p.numel() <= self.dp_bucket_size:
+                if offset + p.numel() - start <= self.dp_bucket_size:
                     buckets[-1] = (start, offset + p.numel() - start, members)
                     members.append((p, offset))
                     continue
             buckets.append((offset, p.numel(), [(p, offset)]))
 
-        layout = _PartitionLayout(tensor, is_muon, buckets, dp_group)
+        layout = _PartitionLayout(tensor, buckets, dp_group)
         self._layouts[key] = (tensor, layout)
         return layout
 
-    def _partition_muon_update(self, layout, muon_input, update):
-        """Write the Muon update of this rank's partition into update, gathering each
-        matrix across data-parallel ranks."""
+    def _partition_update(self, layout, muon_input):
+        """The Muon update of this rank's partition, gathering each matrix across
+        data-parallel ranks."""
+        update = torch.zeros(
+            layout.numel, dtype=torch.float32, device=muon_input.device
+        )
         part_start, part_end = layout.start, layout.start + layout.numel
         for bucket_start, bucket_length, members in layout.buckets:
             bucket_end = bucket_start + bucket_length
@@ -628,6 +601,7 @@ class Muon(Optimizer):
                     update[lo - part_start : hi - part_start] = orth[
                         lo - offset : hi - offset
                     ]
+        return update
 
     # ----------------------------------------------------------------------------
     # Step
@@ -641,56 +615,29 @@ class Muon(Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
-            lr, weight_decay = group["lr"], group["weight_decay"]
-            momentum, (beta1, beta2), eps = (
+            lr, weight_decay, momentum = (
+                group["lr"],
+                group["weight_decay"],
                 group["momentum"],
-                group["betas"],
-                group["eps"],
             )
             for p in group["params"]:
                 if p.grad is None:
                     continue
                 grad = p.grad
-                layout = self._layout(group, p)
-                uses_muon = layout is not None or getattr(p, "use_muon", False)
                 state = self.state[p]
                 if len(state) == 0:
-                    state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(p)
-                    if not (layout is None and uses_muon):
-                        state["exp_avg_sq"] = torch.zeros_like(p)
-                state["step"] += 1
-
-                # Decoupled weight decay, the same for Muon and AdamW
                 if weight_decay != 0.0:
                     p.mul_(1 - lr * weight_decay)
-
                 exp_avg = state["exp_avg"]
-                if layout is None and uses_muon:
-                    exp_avg.lerp_(grad, 1 - momentum)
-                    muon_input = (
-                        grad.lerp(exp_avg, momentum) if self.nesterov else exp_avg
-                    )
-                    p.add_(self._muon_update(p, muon_input).to(p.dtype), alpha=-lr)
-                    continue
+                exp_avg.lerp_(grad, 1 - momentum)
+                muon_input = grad.lerp(exp_avg, momentum) if self.nesterov else exp_avg
 
+                layout = self._layout(group, p)
                 if layout is None:
-                    exp_avg.lerp_(grad, 1 - beta1)
+                    update = self._muon_update(p, muon_input)
                 else:
-                    weight = torch.where(layout.is_muon, 1 - momentum, 1 - beta1)
-                    exp_avg.lerp_(grad, weight.to(exp_avg.dtype))
-                exp_avg_sq = state["exp_avg_sq"]
-                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
-                bias_correction1 = 1 - beta1 ** state["step"]
-                bias_correction2 = 1 - beta2 ** state["step"]
-                update = (exp_avg / bias_correction1).div_(
-                    (exp_avg_sq / bias_correction2).sqrt_().add_(eps)
-                )
-                if layout is not None:
-                    muon_input = (
-                        grad.lerp(exp_avg, momentum) if self.nesterov else exp_avg
-                    )
-                    self._partition_muon_update(layout, muon_input, update)
-                p.add_(update, alpha=-lr)
+                    update = self._partition_update(layout, muon_input)
+                p.add_(update.to(p.dtype), alpha=-lr)
 
         return loss

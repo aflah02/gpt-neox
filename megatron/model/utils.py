@@ -100,7 +100,8 @@ def mark_muon_params(module: Any):
     """Set use_muon on the matrices Muon optimizes, and qkv_split_shapes on fused QKV.
 
     As in Megatron-LM, every 2D linear weight uses Muon except the embedding and the
-    output layer; the rest (embeddings, output layer, norms, biases) use AdamW. The gated
+    output layer; the rest (embeddings, output layer, norms, biases) use
+    muon_scalar_optimizer. The gated
     MLP's fused first layer is one matrix, as Megatron's fc1 is. qkv_split_shapes follows
     Megatron: this rank's rows are groups of sum(qkv_split_shapes) rows, split into Q, K
     and V, which NeoX stores as [head, (Q, K, V), head_dim] rows without GQA and as

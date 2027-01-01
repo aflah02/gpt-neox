@@ -1392,7 +1392,7 @@ class NeoXArgs(*BASE_CLASSES):
             raise ke
 
         # optimizer and scheduler
-        if self.weight_decay_exclude is None and self.weight_decay != 0:
+        if self.weight_decay_exclude is None and self._max_weight_decay() != 0:
             self.weight_decay_exclude = list(DEFAULT_WEIGHT_DECAY_EXCLUSIONS)
         opt_params = self.optimizer or {
             "type": OPT_DEFAULT,
@@ -1673,6 +1673,17 @@ class NeoXArgs(*BASE_CLASSES):
                 "Unsupported attention types: " + ", ".join(unsupported_attention)
             )
 
+    def _max_weight_decay(self):
+        """The largest weight decay of any optimizer: weight_decay, and with optimizer
+        type muon also muon_scalar_optimizer's."""
+        decays = [self.weight_decay]
+        scalar = self.muon_scalar_optimizer
+        is_muon = str((self.optimizer or {}).get("type", "")).lower() == "muon"
+        if is_muon and isinstance(scalar, dict):
+            scalar_params = scalar.get("params") or {}
+            decays.append(scalar_params.get("weight_decay", self.weight_decay))
+        return max(decays)
+
     def _validate_muon(self):
         """Muon rebuilds matrices from DeepSpeed's flat partitions and knows only the
         layouts that megatron.model.utils.mark_muon_params marks. Parameterizations
@@ -1703,6 +1714,33 @@ class NeoXArgs(*BASE_CLASSES):
                 "optimizer type muon doesn't support Transformer Engine layers: "
                 + ", ".join(te_flags)
             )
+        moved = sorted(
+            set((self.optimizer or {}).get("params") or {}) & {"betas", "eps"}
+        )
+        if moved:
+            raise ValueError(
+                "optimizer type muon has no "
+                + " or ".join(moved)
+                + "; set the scalar optimizer's in muon_scalar_optimizer"
+            )
+        scalar = self.muon_scalar_optimizer
+        if scalar is not None:
+            if not isinstance(scalar, dict) or set(scalar) - {"type", "params"}:
+                raise ValueError(
+                    'muon_scalar_optimizer must be {"type": ..., "params": {...}}'
+                )
+            if str(scalar.get("type", "")).lower() not in ("adam", "lion", "sgd"):
+                raise ValueError(
+                    'muon_scalar_optimizer type must be "adam", "lion" or "sgd", got '
+                    f"{scalar.get('type')!r}"
+                )
+            scalar_params = scalar.get("params") or {}
+            if not isinstance(scalar_params, dict):
+                raise ValueError("muon_scalar_optimizer params must be a dict")
+            if scalar_params.get("lr", 1.0) <= 0:
+                raise ValueError("muon_scalar_optimizer lr must be positive")
+            if scalar_params.get("weight_decay", 0.0) < 0:
+                raise ValueError("muon_scalar_optimizer weight_decay must be >= 0")
 
     def validate_values(self):
         # the current codebase assumes running with deepspeed only
@@ -1781,6 +1819,11 @@ class NeoXArgs(*BASE_CLASSES):
             self._validate_parameterization()
         if self.optimizer_type.lower() == "muon":
             self._validate_muon()
+        elif self.muon_scalar_optimizer is not None:
+            raise ValueError(
+                "muon_scalar_optimizer only applies with optimizer type muon, not "
+                f"{self.optimizer_type}"
+            )
 
         for name in ("residual_stream_multiplier", "residual_branch_multiplier"):
             if not getattr(self, name) > 0:
@@ -1852,7 +1895,7 @@ class NeoXArgs(*BASE_CLASSES):
         )
 
         _validate_weight_decay_args(
-            weight_decay=self.weight_decay,
+            weight_decay=self._max_weight_decay(),
             weight_decay_exclude=self.weight_decay_exclude,
             no_weight_tying=self.no_weight_tying,
             pos_emb=self.pos_emb,

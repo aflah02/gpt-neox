@@ -25,6 +25,7 @@ import torch
 
 from megatron import muon
 from megatron.muon import Muon
+from megatron.optimizers import MultiOptimizer
 
 pytestmark = pytest.mark.cpu
 
@@ -32,8 +33,6 @@ HPARAMS = dict(
     lr=0.02,
     momentum=0.95,
     weight_decay=0.01,
-    betas=(0.9, 0.95),
-    eps=1e-8,
     fp32_matmul_prec="highest",
 )
 
@@ -151,43 +150,110 @@ def test_split_qkv_off_orthogonalizes_the_fused_matrix():
     torch.testing.assert_close(p.detach(), reference, rtol=1e-5, atol=1e-6)
 
 
-def test_other_parameters_match_torch_adamw():
-    g = torch.Generator().manual_seed(0)
-    params = [torch.randn(50, 16, generator=g), torch.randn(16, generator=g)]
-    ours = [torch.nn.Parameter(t.clone()) for t in params]
-    theirs = [torch.nn.Parameter(t.clone()) for t in params]
-    optimizer = Muon(ours, **HPARAMS)
-    reference = torch.optim.AdamW(
-        theirs,
-        lr=HPARAMS["lr"],
-        betas=HPARAMS["betas"],
-        eps=HPARAMS["eps"],
-        weight_decay=HPARAMS["weight_decay"],
-    )
-    for _ in range(10):
-        for a, b in zip(ours, theirs):
-            a.grad = torch.randn(a.shape, generator=g)
-            b.grad = a.grad.clone()
-        optimizer.step()
-        reference.step()
-    for a, b in zip(ours, theirs):
-        torch.testing.assert_close(a.detach(), b.detach(), rtol=1e-5, atol=1e-6)
-
-
 def test_muon_state_is_one_buffer():
     p = torch.nn.Parameter(torch.randn(8, 4))
     p.use_muon = True
     optimizer = Muon([p], **HPARAMS)
     p.grad = torch.randn(8, 4)
     optimizer.step()
-    assert set(optimizer.state[p]) == {"step", "exp_avg"}
+    assert set(optimizer.state[p]) == {"exp_avg"}
 
 
-def test_rejects_non_matrix_muon_params():
-    p = torch.nn.Parameter(torch.randn(4))
-    p.use_muon = True
-    with pytest.raises(ValueError, match="2D"):
+@pytest.mark.parametrize("shape, marked", [((4,), True), ((4, 4), False)])
+def test_muon_takes_only_marked_matrices(shape, marked):
+    p = torch.nn.Parameter(torch.randn(shape))
+    p.use_muon = marked
+    with pytest.raises(ValueError, match="use_muon"):
         Muon([p])
+
+
+# ---------------------------------------------------------------------------
+# MultiOptimizer
+# ---------------------------------------------------------------------------
+
+
+def _multi_setup(seed=0):
+    """Muon on two matrices, AdamW on an embedding (decayed) and a norm (not)."""
+    g = torch.Generator().manual_seed(seed)
+    dense = torch.nn.Parameter(torch.randn(32, 24, generator=g) / 5)
+    up = torch.nn.Parameter(torch.randn(48, 32, generator=g) / 5)
+    dense.use_muon = up.use_muon = True
+    embedding = torch.nn.Parameter(torch.randn(50, 32, generator=g))
+    norm = torch.nn.Parameter(torch.ones(32))
+    muon_opt = Muon([{"params": [dense, up]}], **HPARAMS)
+    adamw = torch.optim.AdamW(
+        [{"params": [embedding]}, {"params": [norm], "weight_decay": 0.0}],
+        lr=0.001,
+        betas=(0.9, 0.95),
+        weight_decay=0.1,
+    )
+    return [dense, up, embedding, norm], muon_opt, adamw
+
+
+def _train(params, optimizer, steps, seed):
+    g = torch.Generator().manual_seed(seed)
+    for _ in range(steps):
+        for p in params:
+            p.grad = torch.randn(p.shape, generator=g)
+        optimizer.step()
+
+
+def test_multi_optimizer_steps_each_group_with_its_optimizer():
+    params, muon_opt, adamw = _multi_setup()
+    combined = MultiOptimizer([muon_opt, adamw])
+    ref_params, ref_muon, ref_adamw = _multi_setup()
+    assert combined.param_groups == muon_opt.param_groups + adamw.param_groups
+    g = torch.Generator().manual_seed(1)
+    for _ in range(4):
+        for p, r in zip(params, ref_params):
+            p.grad = torch.randn(p.shape, generator=g)
+            r.grad = p.grad.clone()
+        combined.step()
+        ref_muon.step()
+        ref_adamw.step()
+    for p, r in zip(params, ref_params):
+        torch.testing.assert_close(p.detach(), r.detach())
+    assert combined.state is muon_opt.state is adamw.state
+
+
+def test_multi_optimizer_steps_narrowed_groups():
+    # ZeRO sets param_groups to one group at a time before each step
+    params, muon_opt, adamw = _multi_setup()
+    combined = MultiOptimizer([muon_opt, adamw])
+    ref_params, ref_muon, ref_adamw = _multi_setup()
+    for p, r in zip(params, ref_params):
+        p.grad = torch.ones_like(p)
+        r.grad = torch.ones_like(r)
+    groups = combined.param_groups
+    for group in groups:
+        combined.param_groups = [group]
+        combined.step()
+    combined.param_groups = groups
+    ref_muon.step()
+    ref_adamw.step()
+    for p, r in zip(params, ref_params):
+        torch.testing.assert_close(p.detach(), r.detach())
+
+
+def test_multi_optimizer_state_dict_round_trip():
+    params, muon_opt, adamw = _multi_setup()
+    combined = MultiOptimizer([muon_opt, adamw])
+    _train(params, combined, 3, seed=1)
+    saved = deepcopy(combined.state_dict())
+    saved_params = [p.detach().clone() for p in params]
+    _train(params, combined, 3, seed=2)
+
+    resumed_params, resumed_muon, resumed_adamw = _multi_setup()
+    resumed = MultiOptimizer([resumed_muon, resumed_adamw])
+    with torch.no_grad():
+        for r, p in zip(resumed_params, saved_params):
+            r.copy_(p)
+    resumed.load_state_dict(saved)
+    assert resumed.param_groups[0] is resumed_muon.param_groups[0]
+    assert resumed.state is resumed_muon.state is resumed_adamw.state
+    _train(resumed_params, resumed, 3, seed=2)
+    for p, r in zip(params, resumed_params):
+        torch.testing.assert_close(p.detach(), r.detach())
 
 
 # ---------------------------------------------------------------------------
@@ -242,12 +308,23 @@ def _grad_module():
     return module
 
 
-def _param_groups(module):
-    decay = [module.embedding, module.qkv, module.dense, module.up]
-    return [
-        {"params": decay},
-        {"params": [module.norm, module.bias], "weight_decay": 0.0},
-    ]
+def _optimizer(module, nesterov=True):
+    """Muon for the matrices and AdamW for the rest, as get_optimizer builds them."""
+    muon_opt = Muon(
+        [{"params": [module.qkv, module.dense, module.up]}],
+        nesterov=nesterov,
+        **HPARAMS,
+    )
+    adamw = torch.optim.AdamW(
+        [
+            {"params": [module.embedding]},
+            {"params": [module.norm, module.bias], "weight_decay": 0.0},
+        ],
+        lr=0.001,
+        betas=(0.9, 0.95),
+        weight_decay=0.1,
+    )
+    return MultiOptimizer([muon_opt, adamw])
 
 
 class _GradModel(torch.nn.Module):
@@ -278,16 +355,15 @@ def _deepspeed_worker(rank, world_size, port, mode):
     import torch.distributed as dist
 
     _init_dist(rank, world_size, port)
-    kwargs = dict(HPARAMS, nesterov=True)
     module = _grad_module()
     bf16 = mode != "fp32"
     reference = _grad_module()
     with torch.no_grad():
         for r, p in zip(reference.parameters(), module.parameters()):
             r.copy_(p.bfloat16().float() if bf16 else p)
-    ref_optimizer = Muon(_param_groups(reference), **kwargs)
+    ref_optimizer = _optimizer(reference)
 
-    optimizer = Muon(_param_groups(module), **kwargs)
+    optimizer = _optimizer(module)
     config = {
         "train_micro_batch_size_per_gpu": 1,
         "zero_allow_untested_optimizer": True,
@@ -317,9 +393,12 @@ def _deepspeed_worker(rank, world_size, port, mode):
         worst = max(worst, (full.float() - r).abs().max().item())
     result = dict(
         wrapper=type(ds_optimizer).__name__,
-        partitioned=bool(optimizer._layouts),
+        partitioned=bool(optimizer.optimizers[0]._layouts),
         worst=worst,
-        moved=(module.qkv.detach().float() - _grad_module().qkv).abs().max().item(),
+        moved=min(
+            (p.detach().float() - q).abs().max().item()
+            for p, q in zip(module.parameters(), _grad_module().parameters())
+        ),
     )
     dist.barrier()
     return result
@@ -328,7 +407,7 @@ def _deepspeed_worker(rank, world_size, port, mode):
 @pytest.mark.parametrize(
     "mode, wrapper",
     [
-        ("fp32", "Muon"),
+        ("fp32", "MultiOptimizer"),
         ("bf16", "BF16_Optimizer"),
         ("zero1", "BF16_Optimizer"),
         ("zero2", "DeepSpeedZeroOptimizer"),
@@ -374,15 +453,26 @@ def _neox_config(**overrides):
         zero_optimization={"stage": 0},
         optimizer={
             "type": "muon",
-            "params": {
-                "lr": 0.02,
-                "betas": [0.9, 0.95],
-                "fp32_matmul_prec": "highest",
-            },
+            "params": {"lr": 0.02, "fp32_matmul_prec": "highest"},
+        },
+        muon_scalar_optimizer={
+            "type": "adam",
+            "params": {"lr": 0.002, "betas": [0.9, 0.95]},
         },
     )
     config.update(overrides)
     return config
+
+
+def _stub_apex():
+    """CPU stand-in for Apex FusedAdam (AdamW), which NeoX's adam type builds first."""
+    import sys
+    import types
+
+    apex = types.ModuleType("apex")
+    apex.optimizers = types.ModuleType("apex.optimizers")
+    apex.optimizers.FusedAdam = torch.optim.AdamW
+    sys.modules.update({"apex": apex, "apex.optimizers": apex.optimizers})
 
 
 def _neox_model(tp, config):
@@ -424,6 +514,7 @@ def _neox_tp_worker(rank, world_size, port, config, state_path):
     from megatron.training import get_optimizer
 
     _init_dist(rank, world_size, port)
+    _stub_apex()
     args, model = _neox_model(world_size, config)
     if world_size == 1:
         torch.save(model.state_dict(), state_path)
@@ -542,6 +633,96 @@ def test_mark_muon_params(num_kv_heads):
     assert result["linear1_whole"]
 
 
+def _routing_worker(rank, world_size, port, scalar, weight_decay=0.01):
+    import torch.distributed as dist
+    from megatron.training import get_learning_rate_scheduler, get_optimizer
+
+    _init_dist(rank, world_size, port)
+    _stub_apex()
+    config = _neox_config(muon_scalar_optimizer=scalar, weight_decay=weight_decay)
+    args, model = _neox_model(1, config)
+    optimizer, param_groups = get_optimizer(model, args)
+    scheduler = get_learning_rate_scheduler(optimizer, args)
+    scheduler.step(5)
+    inner = getattr(optimizer, "optimizers", [optimizer])
+    groups = []
+    for opt in inner:
+        for g in opt.param_groups:
+            groups.append(
+                dict(
+                    optimizer=type(opt).__name__,
+                    muon=sorted({getattr(p, "use_muon", False) for p in g["params"]}),
+                    lr=g["lr"],
+                    weight_decay=g["weight_decay"],
+                    extra={k: g[k] for k in ("betas", "momentum") if k in g},
+                )
+            )
+    result = dict(
+        combined=type(optimizer).__name__,
+        groups=groups,
+        returned=len(param_groups),
+        muon_lr=optimizer.param_groups[0]["lr"],
+    )
+    dist.barrier()
+    return result
+
+
+def test_muon_scalar_optimizer_routing():
+    scalar = {
+        "type": "lion",
+        "params": {"lr": 0.001, "betas": [0.9, 0.99], "weight_decay": 0.2},
+    }
+    (result,) = _spawn(_routing_worker, 1, scalar)
+    assert result["combined"] == "MultiOptimizer"
+    muon_groups = [g for g in result["groups"] if g["optimizer"] == "Muon"]
+    lion_groups = [g for g in result["groups"] if g["optimizer"] == "Lion"]
+    assert len(muon_groups) + len(lion_groups) == result["returned"] == 3
+    assert [g["muon"] for g in muon_groups] == [[True]]
+    assert all(g["muon"] == [False] for g in lion_groups)
+    # Lion follows the schedule at 0.001 / 0.02 of the Muon lr
+    muon_lr = result["muon_lr"]
+    assert 0 < muon_lr < 0.02
+    assert muon_groups[0]["lr"] == muon_lr and muon_groups[0]["weight_decay"] == 0.01
+    assert sorted(g["weight_decay"] for g in lion_groups) == [0.0, 0.2]
+    for g in lion_groups:
+        assert g["lr"] == pytest.approx(muon_lr * 0.05)
+        assert g["extra"]["betas"] == [0.9, 0.99]
+
+
+def test_scalar_weight_decay_without_muon_weight_decay():
+    scalar = {"type": "sgd", "params": {"weight_decay": 0.1}}
+    (result,) = _spawn(_routing_worker, 1, scalar, 0.0)
+    muon_groups = [g for g in result["groups"] if g["optimizer"] == "Muon"]
+    sgd_groups = [g for g in result["groups"] if g["optimizer"] == "SGD"]
+    assert [g["weight_decay"] for g in muon_groups] == [0.0]
+    assert sorted(g["weight_decay"] for g in sgd_groups) == [0.0, 0.1]
+
+
+def test_weight_decay_exclude_allowed_with_only_scalar_weight_decay():
+    from megatron.neox_arguments import NeoXArgs
+
+    config = _neox_config(
+        weight_decay=0.0,
+        weight_decay_exclude=["norms", "biases", "input_embeddings"],
+        muon_scalar_optimizer={"type": "adam", "params": {"weight_decay": 0.1}},
+    )
+    args = NeoXArgs.from_dict(config)
+    assert args.weight_decay_exclude == ["norms", "biases", "input_embeddings"]
+    config["muon_scalar_optimizer"]["params"]["weight_decay"] = 0.0
+    with pytest.raises(ValueError, match="cannot be set when"):
+        NeoXArgs.from_dict(config)
+
+
+def test_muon_scalar_optimizer_defaults_to_adam():
+    (result,) = _spawn(_routing_worker, 1, None)
+    scalar_groups = [g for g in result["groups"] if g["optimizer"] != "Muon"]
+    assert {g["optimizer"] for g in scalar_groups} == {"AdamW"}  # the Apex stub
+    for g in scalar_groups:
+        assert g["lr"] == pytest.approx(result["muon_lr"])
+        assert tuple(g["extra"]["betas"]) == (0.9, 0.999)
+    assert sorted(g["weight_decay"] for g in scalar_groups) == [0.0, 0.01]
+
+
 @pytest.mark.parametrize(
     "overrides, message",
     [
@@ -557,6 +738,26 @@ def test_mark_muon_params(num_kv_heads):
         (
             dict(parameterization="mup", mup_base_hidden_size=32),
             "adam and lion optimizers",
+        ),
+        (
+            dict(muon_scalar_optimizer={"type": "sm3", "params": {}}),
+            '"adam", "lion" or "sgd"',
+        ),
+        (
+            dict(muon_scalar_optimizer={"type": "adam", "lr": 0.1}),
+            'must be {"type"',
+        ),
+        (
+            dict(muon_scalar_optimizer={"type": "adam", "params": {"lr": -1.0}}),
+            "lr must be positive",
+        ),
+        (
+            dict(optimizer={"type": "muon", "params": {"lr": 0.02, "eps": 1e-8}}),
+            "muon_scalar_optimizer",
+        ),
+        (
+            dict(optimizer={"type": "adam", "params": {"lr": 0.001}}),
+            "only applies with optimizer type muon",
         ),
     ],
 )
